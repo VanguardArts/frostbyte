@@ -148,6 +148,9 @@ Logs: `journalctl -u frostbyte-daemon -f` · Config: `/etc/frostbyte/frostbyte.c
 
 ```bash
 sudo apt purge frostbyte         # if installed from the .deb
+sudo dnf remove frostbyte        # if installed from the .rpm (Fedora/RHEL/Bazzite/Nobara)
+sudo zypper remove frostbyte     # if installed from the .rpm (openSUSE)
+sudo pacman -R frostbyte         # if installed from the Arch package
 sudo ./uninstall.sh              # if installed from source
                                  # KEEP_DRIVER=1 keeps the DKMS driver
                                  # PURGE=1 also deletes /etc/frostbyte
