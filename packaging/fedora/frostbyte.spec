@@ -6,7 +6,7 @@
 %global drv_ver  7.3.0.1
 
 Name:           frostbyte
-Version: 1.7.0
+Version: 1.7.1
 Release:        1%{?dist}
 Summary:        NitroSense/PredatorSense-style fan & thermal control for Acer laptops
 
@@ -54,6 +54,7 @@ install -m755 cli/frostctl.py             %{buildroot}/usr/lib/frostbyte/
 install -m755 cli/frostbyte-gpu-run      %{buildroot}/usr/lib/frostbyte/
 install -m755 gui/frostbyte_gui.py        %{buildroot}/usr/lib/frostbyte/
 install -m755 keyd/frostbyte-keyd.py      %{buildroot}/usr/lib/frostbyte/
+install -m755 packaging/driver-setup      %{buildroot}/usr/lib/frostbyte/
 install -m644 gui/frostbyte.svg           %{buildroot}/usr/lib/frostbyte/
 
 install -m644 systemd/frostbyte-daemon.service %{buildroot}/usr/lib/systemd/system/
@@ -85,13 +86,8 @@ install -d %{buildroot}/usr/src/%{drv_name}-%{drv_ver}
 cp -a driver/%{drv_name}/. %{buildroot}/usr/src/%{drv_name}-%{drv_ver}/
 
 %post
-if [ -d "/usr/src/%{drv_name}-%{drv_ver}" ] && command -v dkms >/dev/null 2>&1; then
-    dkms add    "%{drv_name}/%{drv_ver}" >/dev/null 2>&1 || :
-    dkms build  "%{drv_name}/%{drv_ver}" >/dev/null 2>&1 || :
-    dkms install "%{drv_name}/%{drv_ver}" >/dev/null 2>&1 || :
-fi
-modprobe -r acer_wmi 2>/dev/null || :
-modprobe acer_wmi 2>/dev/null || :
+# Warns by itself if the driver can't be built; that must not fail the install.
+/usr/lib/frostbyte/driver-setup install || :
 
 if [ ! -e /etc/frostbyte/frostbyte.conf ]; then
     mkdir -p /etc/frostbyte
@@ -100,12 +96,20 @@ fi
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || :
-    systemctl enable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
+    if [ "$1" = "1" ]; then
+        systemctl enable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
+    else
+        systemctl try-restart frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
+    fi
 fi
 
 %preun
-if [ "$1" = "0" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
+if [ "$1" = "0" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
+    fi
+    # Before the files go: DKMS needs the source to remove the driver.
+    /usr/lib/frostbyte/driver-setup remove || :
 fi
 
 %postun
@@ -114,11 +118,6 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 if [ "$1" = "0" ]; then
     rm -f /run/frostbyte.sock
-    if command -v dkms >/dev/null 2>&1; then
-        dkms remove "%{drv_name}/%{drv_ver}" --all >/dev/null 2>&1 || :
-    fi
-    modprobe -r acer_wmi 2>/dev/null || :
-    depmod -a 2>/dev/null || :
 fi
 
 %files
@@ -145,6 +144,9 @@ fi
 /usr/src/%{drv_name}-%{drv_ver}
 
 %changelog
+* Wed Dec 16 2026 FrostByte Contributors <VanguardArts@users.noreply.github.com> - 1.7.1-1
+- Remove the DKMS driver on uninstall; report driver build failures.
+
 * Sat Nov 21 2026 Vanguard Arts SRL <https://vanguardarts.vip/> - 1.7.0-1
 * Wed Nov 18 2026 FrostByte Contributors <VanguardArts@users.noreply.github.com> - 1.5.2-1
 - Initial RPM packaging; mirrors the Debian package file layout.

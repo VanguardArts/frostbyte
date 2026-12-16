@@ -68,7 +68,6 @@ INSTANCE = f"frostbyte-gui-{os.getuid()}"
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "frostbyte.svg")
 HISTORY_SECONDS = 300
-GAUGE_MAX_RPM = 7000.0
 
 # Curves the daemon ships with, used by "Restore defaults".
 DEFAULT_CURVES = {
@@ -251,7 +250,7 @@ class DemoBackend:
                 "manual_cpu": 55, "manual_gpu": 45,
                 "cpu_curve": [list(p) for p in DEFAULT_CURVES["cpu"]],
                 "gpu_curve": [list(p) for p in DEFAULT_CURVES["gpu"]],
-                "profile_ac": "performance", "profile_battery": "quiet",
+                "profile_ac": "balanced", "profile_battery": "quiet",
                 "follow_power_source": True, "cpu_crit": 95, "gpu_crit": 88},
         }
 
@@ -600,6 +599,7 @@ class FanSlider(QWidget):
 
 class Reading(QWidget):
     """One processor: large temperature on the left, fan dial on the right."""
+    max_rpm = 8000      # shared by both dials; grows if a fan is faster
 
     def __init__(self, title, color_key):
         super().__init__()
@@ -614,6 +614,7 @@ class Reading(QWidget):
     def set_state(self, temp=None, rpm=None, duty=None, limit=None, mode=None):
         self.temp, self.rpm, self.duty = temp, rpm, duty
         self.limit, self.mode = limit, mode
+        Reading.max_rpm = max(Reading.max_rpm, rpm or 0)
         self.setAccessibleName(
             f"{self.title}: {temp} degrees, fan {rpm} rpm")
         self.update()
@@ -662,7 +663,7 @@ class Reading(QWidget):
             pen.setColor(QColor(own))
             p.setPen(pen)
             p.drawArc(box, 225 * 16,
-                      int(-270 * 16 * min(1, self.rpm / GAUGE_MAX_RPM)))
+                      int(-270 * 16 * min(1, self.rpm / self.max_rpm)))
         p.setPen(QColor(T["text"] if self.rpm is not None else T["faint"]))
         p.setFont(ui_font(24, QFont.Weight.Medium))
         p.drawText(QRectF(c.x() - r, c.y() - 22, 2 * r, 28), mid,

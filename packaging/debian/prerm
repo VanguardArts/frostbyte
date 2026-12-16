@@ -1,13 +1,24 @@
 #!/bin/sh
-# FrostByte prerm - stop services before files are removed.
+# FrostByte prerm - runs before files are removed or replaced.
 set -e
 
-if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ] || [ "$1" = "upgrade" ]; then
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl disable --now frostbyte-daemon.service frostbyte-keyd.service >/dev/null 2>&1 || true
-    fi
-    # Stopping the daemon returns fans to firmware control (see the daemon's
-    # shutdown handler), so removal never strands the fans on a manual speed.
-fi
+UNITS="frostbyte-daemon.service frostbyte-keyd.service"
+
+# Stopping the daemon returns fans to firmware control (see its shutdown
+# handler), so the fans are never left on a manual speed.
+case "$1" in
+    remove|deconfigure)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now $UNITS >/dev/null 2>&1 || true
+        fi
+        # Here rather than in postrm: DKMS needs the source to remove it.
+        /usr/lib/frostbyte/driver-setup remove || true
+        ;;
+    upgrade)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop $UNITS >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 
 exit 0

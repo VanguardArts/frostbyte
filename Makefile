@@ -3,7 +3,7 @@
 #   make tarball  -> dist/frostbyte-<ver>.tar.gz      (source, any distro)
 #   make dist     -> both
 #   make clean    -> remove dist/
-#   make test     -> daemon tests (fake hardware, no root)
+#   make test     -> tests (fake hardware, no root)
 
 VERSION := $(shell grep -Po 'FROSTBYTE_VERSION = "\K[^"]+' common/frostbyte_common.py)
 

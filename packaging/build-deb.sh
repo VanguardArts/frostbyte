@@ -41,6 +41,7 @@ install -m755 "$here/cli/frostctl.py"            "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/cli/frostbyte-gpu-run"      "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/gui/frostbyte_gui.py"       "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/keyd/frostbyte-keyd.py"     "$STAGE/usr/lib/frostbyte/"
+install -m755 "$here/packaging/driver-setup"     "$STAGE/usr/lib/frostbyte/"
 install -m644 "$here/gui/frostbyte.svg"          "$STAGE/usr/lib/frostbyte/"
 
 cat > "$STAGE/usr/bin/frostbyte" <<'EOF'

@@ -3,7 +3,7 @@
 # Build with:  ./packaging/build-pkg.sh  (wraps makepkg in an Arch container)
 
 pkgname=frostbyte
-pkgver=1.7.0
+pkgver=1.7.1
 pkgrel=1
 pkgdesc="NitroSense/PredatorSense-style fan & thermal control for Acer Nitro/Predator laptops"
 arch=('any')
@@ -34,6 +34,7 @@ package() {
   install -m755 cli/frostbyte-gpu-run      "$pkgdir/usr/lib/frostbyte/"
   install -m755 gui/frostbyte_gui.py       "$pkgdir/usr/lib/frostbyte/"
   install -m755 keyd/frostbyte-keyd.py     "$pkgdir/usr/lib/frostbyte/"
+  install -m755 packaging/driver-setup     "$pkgdir/usr/lib/frostbyte/"
   install -m644 gui/frostbyte.svg          "$pkgdir/usr/lib/frostbyte/"
 
   install -dm755 "$pkgdir/usr/lib/systemd/system"

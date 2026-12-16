@@ -69,6 +69,7 @@ CPU_TEMP_CRIT = 95       # degC: default crit threshold (configurable, [safety])
 GPU_TEMP_CRIT = 88
 CRIT_RELEASE_HYST = 8     # release override when below crit minus this
 CRIT_SUSTAIN_TICKS = 3   # consecutive polls above crit before fans go 100%
+CRIT_COOL_TICKS = 5      # consecutive cool polls before the override ends
 SENSOR_LOST_TICKS = 3    # polls without a reading before a sensor counts as lost
 REASSERT_TICKS = 15      # rewrite manual/curve/max settings this often (~30 s)
 CPU_SENSORS = ("coretemp", "k10temp", "zenpower")   # Intel, AMD, AMD (3rd party)
@@ -415,7 +416,7 @@ class Config:
         self.manual_gpu = 50
         self.cpu_curve = list(DEFAULT_CPU_CURVE)
         self.gpu_curve = list(DEFAULT_GPU_CURVE)
-        self.profile_ac = "performance"
+        self.profile_ac = "balanced"
         self.profile_battery = "balanced"
         self.follow_power_source = True
         self.cpu_crit = CPU_TEMP_CRIT
@@ -539,6 +540,7 @@ class FrostByteDaemon:
         self.running = True
         self.safety_override = False
         self._crit_streak = 0           # consecutive polls above crit temps
+        self._cool_streak = 0           # consecutive cool polls in override
         self.temps = {"cpu": None, "gpu": None}     # readings of the last poll
         self.gpu_asleep = False
         self._seen = set()              # sensors that have worked at least once
@@ -666,12 +668,17 @@ class FrostByteDaemon:
         if not self.safety_override:
             if self._crit_streak >= CRIT_SUSTAIN_TICKS:
                 self.safety_override = True
+                self._cool_streak = 0
                 log.warning("SAFETY OVERRIDE: cpu=%s gpu=%s sustained %d polls "
                             "- forcing fans to 100%%", self.temps["cpu"],
                             self.temps["gpu"], self._crit_streak)
-        elif not unknown and all(
-                self.temps[w] is None or
-                self.temps[w] < limits[w] - CRIT_RELEASE_HYST for w in limits):
+            return
+        # Temperatures jump around: one cool reading doesn't mean it's over.
+        cool = not unknown and all(
+            self.temps[w] is None or
+            self.temps[w] < limits[w] - CRIT_RELEASE_HYST for w in limits)
+        self._cool_streak = self._cool_streak + 1 if cool else 0
+        if self._cool_streak >= CRIT_COOL_TICKS:
             self.safety_override = False
             self._crit_streak = 0
             log.info("temperatures back to safe levels, releasing override")

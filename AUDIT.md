@@ -13,10 +13,12 @@ How each item was established:
 
 Fixed after this audit, with tests in `tests/test_daemon.py`: items 1-7 below, bad curves, the two races,
 the Predator crash cleanup, and the `set-curve` traceback. Item 8: the daemon now reads the GPU temperature from the
-driver and leaves a sleeping card alone; `nvidia-smi` is only a fallback. Whether the card then sleeps is not yet
-confirmed. AMD support (5) is untested on real hardware. The old GUI problems are fixed by the redesign.
+driver and leaves a sleeping card alone; `nvidia-smi` is only a fallback. Confirmed live: the card now sleeps. AMD support (5) is untested on real hardware. The old GUI problems are fixed by the redesign.
 
-Still open: items 9 and 10, and everything else not named here. Line numbers refer to commit 7c2e7e3.
+Fixed in 1.7.1, with tests in `tests/test_packaging.py`: items 9 and 10, deb upgrades re-enabling services,
+the `uninstall.sh` leftovers, the Performance default (now Balanced for new installs), and the missing kernel minimum.
+
+Still open: everything not named here. Line numbers refer to commit 7c2e7e3.
 
 ## Fix first
 

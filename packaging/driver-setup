@@ -1,0 +1,103 @@
+#!/bin/sh
+# FrostByte - build/install or remove the acer-wmi-linuwu DKMS driver.
+#
+#   driver-setup install   exit 1, with an explanation, if it doesn't work
+#   driver-setup remove    must run while /usr/src still has the source
+#
+# Shared by the deb, rpm and Arch packages and uninstall.sh. Safe to repeat.
+# The FROSTBYTE_* variables exist for tests/test_packaging.py.
+
+NAME="acer-wmi-linuwu"
+VER="7.3.0.1"
+TREE="${FROSTBYTE_DKMS_TREE:-/var/lib/dkms}"
+SRC="${FROSTBYTE_DKMS_SRC:-/usr/src}"
+LOG="${FROSTBYTE_DRIVER_LOG:-/var/log/frostbyte-driver.log}"
+KERNEL="$(uname -r)"
+
+run_dkms() {    # $FROSTBYTE_DKMS_OPTS is split on purpose
+    # shellcheck disable=SC2086
+    dkms "$@" $FROSTBYTE_DKMS_OPTS
+}
+
+versions() {    # every driver version DKMS has registered
+    for dir in "$TREE/$NAME"/[0-9]*; do
+        [ -d "$dir" ] && basename "$dir"
+    done
+}
+
+remove_version() {
+    # DKMS refuses to remove a version whose source is gone, which is what
+    # FrostByte packages up to 1.7.0 left behind. Give it a stand-in.
+    standin=""
+    if [ ! -e "$SRC/$NAME-$1/dkms.conf" ]; then
+        standin="$SRC/$NAME-$1"
+        mkdir -p "$standin" && cat > "$standin/dkms.conf" <<EOF
+PACKAGE_NAME="$NAME"
+PACKAGE_VERSION="$1"
+BUILT_MODULE_NAME[0]="acer-wmi"
+DEST_MODULE_LOCATION[0]="/kernel/drivers/platform/x86"
+MAKE[0]="true"
+EOF
+    fi
+    run_dkms remove "$NAME/$1" --all >> "$LOG" 2>&1
+    code=$?
+    [ -n "$standin" ] && rm -rf "$standin"
+    return $code
+}
+
+reload() {
+    [ -n "$FROSTBYTE_NO_MODPROBE" ] && return
+    modprobe -r acer_wmi 2>/dev/null
+    modprobe acer_wmi 2>>"$LOG"
+}
+
+warn() {
+    echo "FrostByte WARNING: $1" >&2
+    echo "  Fan control will not work until this is fixed. Log: $LOG" >&2
+}
+
+{ echo "== driver-setup $1, kernel $KERNEL, $(date)" >> "$LOG"; } 2>/dev/null \
+    || LOG=/dev/null
+
+case "$1" in
+install)
+    for v in $(versions); do
+        [ "$v" = "$VER" ] || remove_version "$v" ||
+            echo "FrostByte: couldn't remove old driver $v, see $LOG" >&2
+    done
+    [ -d "$TREE/$NAME/$VER" ] || run_dkms add "$NAME/$VER" >> "$LOG" 2>&1
+    if ! run_dkms install "$NAME/$VER" -k "$KERNEL" >> "$LOG" 2>&1; then
+        oldest="$(printf '6.14\n%s\n' "$KERNEL" | sort -V | head -n 1)"
+        if [ "$oldest" != "6.14" ]; then
+            warn "the fan driver needs Linux 6.14 or newer; this is $KERNEL."
+        elif [ ! -e "/lib/modules/$KERNEL/build/Makefile" ]; then
+            warn "kernel headers for $KERNEL are missing, so the fan driver wasn't built. Install them, then run: sudo dkms autoinstall"
+        else
+            warn "the fan driver failed to build for $KERNEL."
+        fi
+        exit 1
+    fi
+    reload
+    [ -n "$FROSTBYTE_NO_MODPROBE" ] && exit 0
+    for f in /sys/devices/platform/acer-wmi/*_sense/fan_speed; do
+        [ -e "$f" ] && exit 0
+    done
+    warn "the fan driver is installed but offers no fan control. Try a reboot; if Secure Boot is on, its key must be enrolled; or this model may be unsupported."
+    exit 1
+    ;;
+remove)
+    status=0
+    for v in $(versions); do
+        remove_version "$v" || {
+            status=1
+            echo "FrostByte: couldn't remove driver $v, see $LOG" >&2
+        }
+    done
+    reload      # back to the kernel's own acer_wmi
+    exit $status
+    ;;
+*)
+    echo "usage: driver-setup install|remove" >&2
+    exit 2
+    ;;
+esac

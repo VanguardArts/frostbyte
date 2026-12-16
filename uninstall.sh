@@ -6,6 +6,8 @@
 #
 set -euo pipefail
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
@@ -19,18 +21,18 @@ systemctl daemon-reload
 
 say "Removing app files"
 rm -rf /opt/frostbyte
-rm -f /usr/local/bin/frostctl /usr/local/bin/frostbyte /usr/local/bin/frostbyte-keyd
+rm -f /usr/local/bin/frostctl /usr/local/bin/frostbyte \
+      /usr/local/bin/frostbyte-keyd /usr/local/bin/frostbyte-gpu-run
 rm -f /usr/share/applications/frostbyte.desktop
 rm -f /usr/share/pixmaps/frostbyte.svg
+rm -f /usr/share/icons/hicolor/*/apps/frostbyte.png \
+      /usr/share/icons/hicolor/scalable/apps/frostbyte.svg
 rm -f /run/frostbyte.sock
 
 if [[ "${KEEP_DRIVER:-0}" != "1" ]]; then
     say "Removing kernel driver"
-    modprobe -r acer_wmi 2>/dev/null || true
-    ver=$(dkms status acer-wmi-linuwu 2>/dev/null | head -1 | cut -d, -f1 | cut -d/ -f2 || true)
-    [[ -n "${ver:-}" ]] && dkms remove "acer-wmi-linuwu/$ver" --all || true
-    depmod -a || true
-    echo "  (the in-tree acer_wmi driver will be used after reboot)"
+    "$here/packaging/driver-setup" remove || true
+    rm -rf /usr/src/acer-wmi-linuwu-*
 fi
 
 if [[ "${PURGE:-0}" == "1" ]]; then

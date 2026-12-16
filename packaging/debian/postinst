@@ -2,8 +2,7 @@
 # FrostByte postinst - configure driver (DKMS), config and services.
 set -e
 
-DKMS_NAME="acer-wmi-linuwu"
-DKMS_VER="7.3.0.1"
+UNITS="frostbyte-daemon.service frostbyte-keyd.service"
 
 if [ "$1" = "configure" ]; then
     # --- neutralize conflicting DAMX/Linuwu-Sense leftovers ---------------
@@ -16,16 +15,9 @@ if [ "$1" = "configure" ]; then
         systemctl disable --now nitro-key-detection.service >/dev/null 2>&1 || true
     fi
 
-    # --- build & install the kernel driver via DKMS ------------------------
-    if [ -d "/usr/src/${DKMS_NAME}-${DKMS_VER}" ] && command -v dkms >/dev/null 2>&1; then
-        dkms add    "${DKMS_NAME}/${DKMS_VER}" >/dev/null 2>&1 || true
-        dkms build  "${DKMS_NAME}/${DKMS_VER}" >/dev/null 2>&1 || true
-        dkms install "${DKMS_NAME}/${DKMS_VER}" >/dev/null 2>&1 || true
-    fi
-
-    # Load it for the running kernel (best effort; works after reboot anyway)
-    modprobe -r acer_wmi 2>/dev/null || true
-    modprobe acer_wmi 2>/dev/null || true
+    # --- kernel driver: warns by itself, and must not fail the install ------
+    driver=ok
+    /usr/lib/frostbyte/driver-setup install || driver=failed
 
     # --- default configuration ---------------------------------------------
     if [ ! -e /etc/frostbyte/frostbyte.conf ]; then
@@ -36,10 +28,24 @@ if [ "$1" = "configure" ]; then
     # --- services ------------------------------------------------------------
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
-        systemctl enable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || true
+        # Packages before 1.7.1 disabled the services on every upgrade, so
+        # they have to be enabled again when coming from one of those.
+        if [ -z "$2" ] || dpkg --compare-versions "$2" lt 1.7.1; then
+            systemctl enable --now $UNITS 2>/dev/null || true
+        else
+            for unit in $UNITS; do      # leave disabled services disabled
+                if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+                    systemctl restart "$unit" || true
+                fi
+            done
+        fi
     fi
 
-    echo "FrostByte installed. GUI: run 'frostbyte' - CLI: frostctl status"
+    if [ "$driver" = ok ]; then
+        echo "FrostByte installed. GUI: run 'frostbyte' - CLI: frostctl status"
+    else
+        echo "FrostByte installed WITHOUT a working fan driver, see the warning above."
+    fi
 fi
 
 exit 0

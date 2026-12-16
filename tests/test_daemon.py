@@ -97,7 +97,7 @@ class Safety(Base):
         self.ticks(d, 5)
         self.assertTrue(d.safety_override)
         d.hw.cpu = 80
-        d.tick()
+        self.ticks(d, 5)
         self.assertEqual((d.safety_override, d.hw.fans), (False, (0, 0)))
 
     def test_failed_override_write_is_retried(self):
@@ -128,8 +128,18 @@ class Safety(Base):
         self.overheat(d)
         d.dispatch({"cmd": "set_fans", "cpu": 40, "gpu": 45})
         d.hw.cpu = 60
-        d.tick()
+        self.ticks(d, 5)
         self.assertEqual(d.hw.fans, (40, 45))
+
+    def test_override_needs_steady_cooling_to_end(self):
+        d = self.daemon()
+        self.overheat(d)
+        for cpu in (80, 80, 80, 80, 92, 80, 80, 80, 80):
+            d.hw.cpu = cpu
+            d.tick()
+            self.assertEqual(d.hw.fans, (100, 100))
+        d.tick()
+        self.assertEqual(d.hw.fans, (0, 0))
 
     def test_lost_sensor_keeps_override(self):
         d = self.daemon()
@@ -151,7 +161,7 @@ class Safety(Base):
         d.hw.gpu = None
         self.overheat(d)
         d.hw.cpu = 60
-        d.tick()
+        self.ticks(d, 5)
         self.assertFalse(d.safety_override)
 
     def test_lost_sensor_returns_that_fan_to_firmware(self):

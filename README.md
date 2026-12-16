@@ -90,6 +90,9 @@ A GitHub Actions workflow builds the `.deb`, `.rpm` and Arch package natively
 on their own distros and attaches them on every tag, so each package is
 produced by the correct toolchain.
 
+> **Requires Linux 6.14 or newer.** On an older kernel the packages install,
+> but warn that the fan driver can't be built and fan control won't work.
+
 ### From source (any distro)
 
 `install.sh` auto-detects your package manager (`apt`/`dnf`/`pacman`/`zypper`)
