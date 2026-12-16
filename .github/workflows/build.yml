@@ -29,6 +29,7 @@ jobs:
 
   nix:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - name: Build the flake and start the GUI
@@ -39,9 +40,9 @@ jobs:
             git config --global --add safe.directory "*"
             nix build --no-update-lock-file -L
             ./result/bin/frostctl --version
-            ./result/bin/frostbyte-daemon 2>&1 | head -3 || true
+            timeout -k 5 5 ./result/bin/frostbyte-daemon 2>&1 | grep "daemon .* started"
             export QT_QPA_PLATFORM=offscreen
-            code=0; timeout 10 ./result/bin/frostbyte --demo || code=$?
+            code=0; timeout -k 5 10 ./result/bin/frostbyte --demo || code=$?
             test "$code" = 124    # still running when stopped
           '
 
