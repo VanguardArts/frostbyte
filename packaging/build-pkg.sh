@@ -24,7 +24,7 @@ git -C "$here" archive --format=tar.gz --prefix=frostbyte-$VER/ \
 "$RT" run --rm \
     -v "$here/packaging/arch":/src:ro \
     -v "$here/dist":/out \
-    archlinux:latest bash -c '
+    "${ARCH_IMAGE:-archlinux:latest}" bash -c '
         set -euo pipefail
         pacman -Sy --noconfirm --needed base-devel git >/dev/null
         useradd -m builder

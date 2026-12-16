@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build the flake and start the GUI
         run: |
-          docker run --rm -v "$PWD":/src:ro nixos/nix sh -euc '
+          docker run --rm -v "$PWD":/src:ro ghcr.io/nixos/nix sh -euc '
             export NIX_CONFIG="experimental-features = nix-command flakes"
             cp -r /src /work && cd /work
             git config --global --add safe.directory "*"
@@ -69,7 +69,7 @@ jobs:
         run: git diff --exit-code
       - name: Check that openSUSE can resolve the dependencies
         run: |
-          docker run --rm -v "$PWD/dist":/dist:ro opensuse/tumbleweed sh -c \
+          docker run --rm -v "$PWD/dist":/dist:ro registry.opensuse.org/opensuse/tumbleweed sh -c \
             'zypper -n --no-gpg-checks install --dry-run /dist/*.noarch.rpm'
       - uses: actions/upload-artifact@v6
         with:
@@ -81,6 +81,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Build Arch package in Arch container
+        env:
+          ARCH_IMAGE: ghcr.io/archlinux/archlinux:latest   # not Docker Hub: it limits CI
         run: ./packaging/build-pkg.sh
       - uses: actions/upload-artifact@v6
         with:
