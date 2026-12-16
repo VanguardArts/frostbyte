@@ -41,6 +41,7 @@ install -m755 "$here/cli/frostctl.py"            "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/cli/frostbyte-gpu-run"      "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/gui/frostbyte_gui.py"       "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/keyd/frostbyte-keyd.py"     "$STAGE/usr/lib/frostbyte/"
+install -m755 "$here/update/frostbyte-update.py" "$STAGE/usr/lib/frostbyte/"
 install -m755 "$here/packaging/driver-setup"     "$STAGE/usr/lib/frostbyte/"
 install -m644 "$here/gui/frostbyte.svg"          "$STAGE/usr/lib/frostbyte/"
 
@@ -56,6 +57,11 @@ ln -s ../lib/frostbyte/frostbyte-gpu-run "$STAGE/usr/bin/frostbyte-gpu-run"
 # --- systemd, desktop, icon, config template --------------------------------
 install -m644 "$here/systemd/frostbyte-daemon.service" "$STAGE/usr/lib/systemd/system/"
 install -m644 "$here/systemd/frostbyte-keyd.service"   "$STAGE/usr/lib/systemd/system/"
+install -m644 "$here/systemd/frostbyte-update@.service" "$here/systemd/frostbyte-update.timer" \
+    "$STAGE/usr/lib/systemd/system/"
+# Always on; it does nothing unless the user chose automatic updates.
+install -d "$STAGE/usr/lib/systemd/system/timers.target.wants"
+ln -s ../frostbyte-update.timer "$STAGE/usr/lib/systemd/system/timers.target.wants/"
 # units reference /opt paths in-tree; point them at /usr/lib/frostbyte
 sed -i 's|/opt/frostbyte|/usr/lib/frostbyte|g' \
     "$STAGE/usr/lib/systemd/system/"frostbyte-*.service

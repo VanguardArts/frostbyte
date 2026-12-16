@@ -73,6 +73,44 @@ def cmd_status(_args):
         print("Battery calibration is RUNNING - keep the charger plugged in")
 
 
+def wait_for_update():
+    """Follow the updater until it is done; returns its final state."""
+    shown = None
+    while True:
+        try:
+            s = fb.get_status()["update"]
+        except fb.DaemonError:          # restarting as part of the update
+            time.sleep(1)
+            continue
+        if s["state"] not in fb.UPDATE_BUSY:
+            return s
+        if s["state"] != shown:
+            shown = s["state"]
+            print(shown.capitalize() + "...", flush=True)
+        time.sleep(.5)
+
+
+def cmd_update(args):
+    if args.mode:
+        fb.request({"cmd": "set_update_mode", "mode": args.mode})
+        print({"auto": "Updates install by themselves",
+               "manual": "Updates are only checked for when you ask",
+               "off": "Updates are turned off"}[args.mode])
+        return
+    fb.request({"cmd": f"{args.action}_update"})
+    s = wait_for_update()
+    if s["state"] == "error":
+        raise fb.DaemonError(s["error"])
+    if s["state"] == "updated":
+        print(f"Updated to FrostByte {s['version']}")
+    elif s["state"] == "available":
+        print(f"FrostByte {s['version']} is available\n\n{s['notes']}\n")
+        print("Install it with: frostctl update install" if s["installable"]
+              else f"Get it from {fb.RELEASES_URL}")
+    else:
+        print("FrostByte is up to date")
+
+
 def cmd_settings(_args):
     s = fb.get_status()
     for command, (name, text) in SWITCHES.items():
@@ -287,6 +325,15 @@ def build_parser():
     sp.add_argument("which", choices=["cpu", "gpu"])
     sp.add_argument("points", help="comma separated TEMP:PCT pairs")
     sp.set_defaults(func=cmd_set_curve)
+
+    sp = sub.add_parser("update", help="check for a new version, install it, "
+                        "or choose how updates work")
+    sp.add_argument("action", choices=["check", "install"], nargs="?",
+                    default="check")
+    sp.add_argument("--mode", choices=fb.UPDATE_MODES,
+                    help="auto: install by itself, manual: only when you ask, "
+                    "off: never check")
+    sp.set_defaults(func=cmd_update)
 
     sp = sub.add_parser("watch", help="live one-line status (Ctrl-C to quit)")
     sp.set_defaults(func=cmd_watch)

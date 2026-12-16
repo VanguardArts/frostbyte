@@ -132,6 +132,7 @@ cp "$here/cli/frostbyte-gpu-run"      "$PREFIX/"
 cp "$here/gui/frostbyte_gui.py"       "$PREFIX/"
 cp "$here/gui/frostbyte.svg"          "$PREFIX/"
 cp "$here/keyd/frostbyte-keyd.py"     "$PREFIX/"
+cp "$here/update/frostbyte-update.py" "$PREFIX/"
 chmod 755 "$PREFIX/frostbyte-daemon.py" "$PREFIX/frostctl.py" \
           "$PREFIX/frostbyte_gui.py" "$PREFIX/frostbyte-keyd.py" \
           "$PREFIX/frostbyte-gpu-run"
@@ -153,9 +154,13 @@ ok "frostctl + frostbyte installed"
 
 cp "$here/systemd/frostbyte-daemon.service" /etc/systemd/system/
 cp "$here/systemd/frostbyte-keyd.service" /etc/systemd/system/
+# A copy installed from source can check for updates, but not install them.
+cp "$here/systemd/frostbyte-update@.service" \
+   "$here/systemd/frostbyte-update.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now frostbyte-daemon.service
 systemctl enable --now frostbyte-keyd.service
+systemctl enable --now frostbyte-update.timer
 ok "daemon + NitroSense key handler enabled and started"
 
 install -Dm644 "$here/gui/frostbyte.svg" /usr/share/pixmaps/frostbyte.svg

@@ -1,0 +1,11 @@
+[Unit]
+Description=FrostByte update (%i)
+Documentation=https://github.com/VanguardArts/frostbyte
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Separate from the daemon, which is restarted while a package is installed.
+ExecStart=/usr/bin/python3 /opt/frostbyte/frostbyte-update.py %i
+TimeoutStartSec=30min

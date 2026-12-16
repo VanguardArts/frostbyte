@@ -28,6 +28,7 @@ if [ "$1" = "configure" ]; then
     # --- services ------------------------------------------------------------
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
+        systemctl start frostbyte-update.timer 2>/dev/null || true
         # Packages before 1.7.1 disabled the services on every upgrade, so
         # they have to be enabled again when coming from one of those.
         if [ -z "$2" ] || dpkg --compare-versions "$2" lt 1.7.1; then

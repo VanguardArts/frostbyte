@@ -9,6 +9,7 @@ _setup() {
     cp /usr/share/frostbyte/frostbyte.conf /etc/frostbyte/frostbyte.conf || :
   fi
   systemctl daemon-reload || :
+  systemctl start frostbyte-update.timer 2>/dev/null || :
 }
 
 post_install() {
@@ -23,6 +24,7 @@ post_upgrade() {
 
 pre_remove() {
   systemctl disable --now $_units 2>/dev/null || :
+  systemctl stop frostbyte-update.timer 2>/dev/null || :
   # Before the files go: DKMS needs the source to remove the driver.
   /usr/lib/frostbyte/driver-setup remove || :
 }

@@ -51,6 +51,8 @@ from frostbyte_common import (  # noqa: E402
     FROSTBYTE_VERSION, SOCKET_PATH, CONFIG_PATH, LOG_PATH,
     MODE_AUTO, MODE_MANUAL, MODE_MAX, MODE_CURVE, ALL_MODES, MIN_FAN_PCT,
     DEVICE_SETTINGS, KEYBOARD_EFFECTS, KEYBOARD_DIRECTIONS, check_lighting,
+    UPDATE_AUTO, UPDATE_MANUAL, UPDATE_OFF, UPDATE_MODES, UPDATE_BUSY,
+    read_update_state, write_update_state,
 )
 
 # ---------------------------------------------------------------------------
@@ -428,6 +430,12 @@ def _mode(raw):
     return raw.strip().lower()
 
 
+def _update_mode(raw):
+    if raw.strip().lower() not in UPDATE_MODES:
+        raise ValueError(f"unknown update mode {raw!r}")
+    return raw.strip().lower()
+
+
 def _bool(raw):
     return configparser.ConfigParser.BOOLEAN_STATES[raw.strip().lower()]
 
@@ -477,6 +485,7 @@ class Config:
         ("safety", "cpu_crit", "cpu_crit", _int_between(85, 105), str),
         ("safety", "gpu_crit", "gpu_crit", _int_between(75, 100), str),
         ("keyboard", "lighting", "lighting", _lighting, _lighting_text),
+        ("updates", "mode", "update_mode", _update_mode, str),
     )
 
     def __init__(self):
@@ -491,6 +500,7 @@ class Config:
         self.cpu_crit = CPU_TEMP_CRIT
         self.gpu_crit = GPU_TEMP_CRIT
         self.lighting = None            # None: leave the keyboard alone
+        self.update_mode = UPDATE_MANUAL
         self._stored = self._values()
 
     def _values(self):
@@ -947,6 +957,7 @@ class FrostByteDaemon:
             **{name: flag(name) for name in DEVICE_SETTINGS
                if name != "usb_charging"},
             "keyboard": self.hw.has_keyboard(),
+            "update": self._update_state(),
             "config": {
                 "manual_cpu": self.config.manual_cpu,
                 "manual_gpu": self.config.manual_gpu,
@@ -958,8 +969,33 @@ class FrostByteDaemon:
                 "cpu_crit": self.config.cpu_crit,
                 "gpu_crit": self.config.gpu_crit,
                 "lighting": self.config.lighting,
+                "update_mode": self.config.update_mode,
             },
         }
+
+    @staticmethod
+    def _update_state():
+        found = read_update_state()
+        if found["state"] in ("available", "error") and \
+                found.get("version") == FROSTBYTE_VERSION:
+            return {"state": "idle"}        # installed some other way since
+        return found
+
+    @staticmethod
+    def _start_update(action):
+        """Run the updater in its own service; see update/frostbyte-update.py."""
+        if read_update_state()["state"] in UPDATE_BUSY:
+            return {"ok": False, "error": "an update is already in progress"}
+        write_update_state("checking")
+        try:
+            subprocess.run(["systemctl", "start", "--no-block",
+                            f"frostbyte-update@{action}.service"],
+                           check=True, capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.error("cannot start the updater: %s", exc)
+            write_update_state("error", error="couldn't start the updater")
+            return {"ok": False, "error": "couldn't start the updater"}
+        return {"ok": True}
 
     # -- command dispatch ----------------------------------------------------------
 
@@ -1042,6 +1078,23 @@ class FrostByteDaemon:
                             "error": "the driver refused the lighting"}
                 self.config.lighting = light
                 return {"ok": True, "saved": self.config.save()}
+
+            if cmd == "set_update_mode":
+                mode = str(req.get("mode", "")).lower()
+                if mode not in UPDATE_MODES:
+                    return {"ok": False, "error": f"bad update mode {mode!r}"}
+                self.config.update_mode = mode
+                if not self.config.save():      # the updater reads the file
+                    return {"ok": False, "error": "couldn't save the setting"}
+                if mode == UPDATE_AUTO and \
+                        read_update_state()["state"] not in UPDATE_BUSY:
+                    return self._start_update("auto")
+                return {"ok": True}
+
+            if cmd in ("check_update", "install_update"):
+                if self.config.update_mode == UPDATE_OFF:
+                    return {"ok": False, "error": "updates are turned off"}
+                return self._start_update(cmd.split("_")[0])
 
             if cmd == "set_follow_power":
                 self.config.follow_power_source = bool(req.get("enabled"))

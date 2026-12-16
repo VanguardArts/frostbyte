@@ -6,7 +6,7 @@
 %global drv_ver  7.3.0.1
 
 Name:           frostbyte
-Version: 1.8.0
+Version: 1.9.0
 Release:        1%{?dist}
 Summary:        NitroSense/PredatorSense-style fan & thermal control for Acer laptops
 
@@ -19,6 +19,7 @@ BuildArch:      noarch
 
 Requires:       dkms
 Requires:       kmod
+Requires:       /usr/bin/openssl
 Requires:       python3
 # Fedora and openSUSE spell it differently.
 Requires:       (python3-pyqt6 or python3-PyQt6)
@@ -57,11 +58,15 @@ install -m755 cli/frostctl.py             %{buildroot}/usr/lib/frostbyte/
 install -m755 cli/frostbyte-gpu-run      %{buildroot}/usr/lib/frostbyte/
 install -m755 gui/frostbyte_gui.py        %{buildroot}/usr/lib/frostbyte/
 install -m755 keyd/frostbyte-keyd.py      %{buildroot}/usr/lib/frostbyte/
+install -m755 update/frostbyte-update.py  %{buildroot}/usr/lib/frostbyte/
 install -m755 packaging/driver-setup      %{buildroot}/usr/lib/frostbyte/
 install -m644 gui/frostbyte.svg           %{buildroot}/usr/lib/frostbyte/
 
 install -m644 systemd/frostbyte-daemon.service %{buildroot}/usr/lib/systemd/system/
 install -m644 systemd/frostbyte-keyd.service   %{buildroot}/usr/lib/systemd/system/
+install -m644 systemd/frostbyte-update@.service systemd/frostbyte-update.timer %{buildroot}/usr/lib/systemd/system/
+install -d %{buildroot}/usr/lib/systemd/system/timers.target.wants
+ln -s ../frostbyte-update.timer %{buildroot}/usr/lib/systemd/system/timers.target.wants/
 # The in-tree units reference /opt/frostbyte; repoint them at /usr/lib/frostbyte.
 sed -i 's|/opt/frostbyte|/usr/lib/frostbyte|g' \
     %{buildroot}/usr/lib/systemd/system/frostbyte-*.service
@@ -99,6 +104,7 @@ fi
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || :
+    systemctl start frostbyte-update.timer 2>/dev/null || :
     if [ "$1" = "1" ]; then
         systemctl enable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
     else
@@ -110,6 +116,7 @@ fi
 if [ "$1" = "0" ]; then
     if command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now frostbyte-daemon.service frostbyte-keyd.service 2>/dev/null || :
+        systemctl stop frostbyte-update.timer 2>/dev/null || :
     fi
     # Before the files go: DKMS needs the source to remove the driver.
     /usr/lib/frostbyte/driver-setup remove || :
@@ -131,6 +138,9 @@ fi
 /usr/bin/frostbyte-gpu-run
 /usr/lib/systemd/system/frostbyte-daemon.service
 /usr/lib/systemd/system/frostbyte-keyd.service
+/usr/lib/systemd/system/frostbyte-update@.service
+/usr/lib/systemd/system/frostbyte-update.timer
+/usr/lib/systemd/system/timers.target.wants/frostbyte-update.timer
 /usr/share/applications/frostbyte.desktop
 /usr/share/pixmaps/frostbyte.svg
 /usr/share/icons/hicolor/scalable/apps/frostbyte.svg
@@ -147,6 +157,9 @@ fi
 /usr/src/%{drv_name}-%{drv_ver}
 
 %changelog
+* Wed Dec 16 2026 Vanguard Arts SRL <https://vanguardarts.vip/> - 1.9.0-1
+- Optional updates from signed GitHub releases.
+
 * Wed Dec 16 2026 FrostByte Contributors <VanguardArts@users.noreply.github.com> - 1.8.0-1
 - Keyboard colors, USB charging, LCD overdrive, boot sound, calibration.
 - Only users at the laptop and administrators can change settings.

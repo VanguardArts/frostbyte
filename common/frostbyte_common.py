@@ -18,16 +18,22 @@
 #
 """Shared constants and the Unix-socket client used by frostctl and the GUI."""
 
+import configparser
 import json
 import os
 import socket
 import sys
+import tempfile
+import time
 
-FROSTBYTE_VERSION = "1.8.0"
+FROSTBYTE_VERSION = "1.9.0"
 
 SOCKET_PATH = "/run/frostbyte.sock"
 CONFIG_PATH = "/etc/frostbyte/frostbyte.conf"
 LOG_PATH = "/var/log/frostbyte.log"
+UPDATE_STATE_PATH = "/run/frostbyte-update.json"
+
+RELEASES_URL = "https://github.com/VanguardArts/frostbyte/releases"
 
 # Fan control modes
 MODE_AUTO = "auto"        # firmware (EC) controls the fans
@@ -36,6 +42,11 @@ MODE_MAX = "max"          # firmware turbo / maximum speed
 MODE_CURVE = "curve"      # daemon applies the user-defined curves
 
 ALL_MODES = (MODE_AUTO, MODE_MANUAL, MODE_MAX, MODE_CURVE)
+
+# Updates: install them automatically, only when asked, or never look.
+UPDATE_AUTO, UPDATE_MANUAL, UPDATE_OFF = "auto", "manual", "off"
+UPDATE_MODES = (UPDATE_AUTO, UPDATE_MANUAL, UPDATE_OFF)
+UPDATE_BUSY = ("checking", "downloading", "installing")     # states in progress
 
 # Slower than this the fans barely turn, so FrostByte never asks for it:
 # anything below hands the fan to the firmware, like 0 does.
@@ -63,6 +74,39 @@ KEYBOARD_EFFECTS = {
     "twinkling": ("speed", "color"),
 }
 KEYBOARD_DIRECTIONS = ("left", "right")     # towards; driver values 1 and 2
+
+
+def read_update_mode() -> str:
+    """The user's choice in CONFIG_PATH. Anything unclear means "manual"."""
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read(CONFIG_PATH, encoding="utf-8")
+        mode = parser.get("updates", "mode", fallback=UPDATE_MANUAL)
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return UPDATE_MANUAL
+    mode = mode.strip().lower()
+    return mode if mode in UPDATE_MODES else UPDATE_MANUAL
+
+
+def write_update_state(state, **details):
+    """Publish the updater's progress. Root only."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(UPDATE_STATE_PATH),
+                               prefix=".frostbyte-update.")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"state": state, "time": time.time(), **details}, fh)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, UPDATE_STATE_PATH)
+
+
+def read_update_state() -> dict:
+    try:
+        with open(UPDATE_STATE_PATH, encoding="utf-8") as fh:
+            found = json.load(fh)
+        if found["state"] in UPDATE_BUSY and time.time() - found["time"] > 1800:
+            return {"state": "error", "error": "the update stopped halfway"}
+        return found
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"state": "idle"}
 
 
 def check_lighting(effect, brightness=100, speed=5, direction="right",

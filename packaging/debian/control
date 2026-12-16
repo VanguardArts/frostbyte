@@ -4,7 +4,7 @@ Section: utils
 Priority: optional
 Architecture: all
 Maintainer: Vanguard Arts SRL <VanguardArts@users.noreply.github.com>
-Depends: dkms, kmod, python3, python3-pyqt6
+Depends: dkms, kmod, openssl, python3, python3-pyqt6
 Recommends: linux-headers-generic
 Homepage: https://github.com/VanguardArts/frostbyte
 Description: NitroSense/PredatorSense-style fan & thermal control for Acer laptops

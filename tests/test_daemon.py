@@ -312,6 +312,51 @@ class ConfigFile(Base):
         self.assertEqual(fbd.Config.load().mode, "max")
 
 
+class Updates(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(fbd.sys.modules["frostbyte_common"],
+                              "UPDATE_STATE_PATH",
+                              os.path.join(self.dir, "update.json"))
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(fbd.subprocess, "run")
+        self.run_ = p.start()
+        self.addCleanup(p.stop)
+
+    def started(self):
+        return [c.args[0][-1] for c in self.run_.call_args_list]
+
+    def test_nothing_is_checked_unless_asked(self):
+        d = self.daemon(TEMPLATE)
+        self.ticks(d, 5)
+        self.assertEqual(d.status()["config"]["update_mode"], "manual")
+        self.assertEqual(self.started(), [])
+        self.assertTrue(d.dispatch({"cmd": "check_update"})["ok"])
+        self.assertEqual(self.started(), ["frostbyte-update@check.service"])
+        self.assertEqual(d.status()["update"]["state"], "checking")
+        self.assertFalse(d.dispatch({"cmd": "install_update"})["ok"])
+
+    def test_modes(self):
+        d = self.daemon()
+        self.assertTrue(d.dispatch({"cmd": "set_update_mode",
+                                    "mode": "off"})["ok"])
+        self.assertFalse(d.dispatch({"cmd": "check_update"})["ok"])
+        self.assertFalse(d.dispatch({"cmd": "set_update_mode",
+                                     "mode": "x"})["ok"])
+        self.assertEqual(self.started(), [])
+        d.dispatch({"cmd": "set_update_mode", "mode": "auto"})
+        self.assertEqual(fbd.Config.load().update_mode, "auto")
+        self.assertEqual(self.started(), ["frostbyte-update@auto.service"])
+
+    def test_old_news_is_dropped(self):
+        d = self.daemon()
+        for version, state in ((fbd.FROSTBYTE_VERSION, "idle"),
+                               ("99.0.0", "available")):
+            fbd.write_update_state("available", version=version)
+            self.assertEqual(d.status()["update"]["state"], state)
+
+
 class Commands(Base):
     def test_unsafe_curves_are_rejected(self):
         d = self.daemon()

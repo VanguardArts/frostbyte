@@ -10,6 +10,7 @@ case "$1" in
     remove|deconfigure)
         if command -v systemctl >/dev/null 2>&1; then
             systemctl disable --now $UNITS >/dev/null 2>&1 || true
+            systemctl stop frostbyte-update.timer >/dev/null 2>&1 || true
         fi
         # Here rather than in postrm: DKMS needs the source to remove it.
         /usr/lib/frostbyte/driver-setup remove || true

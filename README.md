@@ -45,6 +45,8 @@ DKMS package that rebuilds itself on every kernel update.
 - 🛟 **Safety override** — fans are forced to 100% only on *sustained*
   critical heat (~6s, thresholds configurable); brief turbo spikes are
   ignored, and fans return to firmware control if the daemon stops
+- ⬆ **Updates your way** — automatic, only when you ask, or never, from signed
+  GitHub releases
 - 🖥 **GUI + CLI + tray** — PyQt6 dashboard, `frostctl` for scripts, system tray
 - 🔘 **NitroSense key support** — the dedicated **N** key toggles the FrostByte
   window, exactly like on Windows (works under X11 and Wayland, no desktop
@@ -164,6 +166,8 @@ frostctl boot-sound off
 frostctl calibrate start            # battery calibration, takes hours
 frostctl keyboard static ff0000 00ff00 0000ff ffffff
 frostctl keyboard wave --speed 3 --direction left
+
+frostctl update      # check for a new version
 ```
 
 Fan speeds below 20% barely turn the fans, so FrostByte hands the fan to the
@@ -186,10 +190,29 @@ Logs: `journalctl -u frostbyte-daemon -f` · Config: `/etc/frostbyte/frostbyte.c
 
 ## Update
 
-Download the newer package from
-[Releases](https://github.com/VanguardArts/frostbyte/releases) and install it
-the same way. Your settings are kept. Then quit FrostByte from the tray and
-open it again. See the [changelog](CHANGELOG.md) for what changed.
+Choose how in **Settings → Updates**, or with `frostctl update --mode`:
+
+| Setting | What it does |
+|---|---|
+| Automatic (`auto`) | Checks GitHub every six hours and installs new versions by itself |
+| Manual (`manual`, the default) | Connects only when you press **Check now** or run `frostctl update` |
+| Off (`off`) | Never checks |
+
+```bash
+frostctl update              # is there a new version?
+frostctl update install      # install it
+```
+
+This works for the `.deb`, `.rpm` and Arch packages. Each release is signed,
+and FrostByte checks the signature and the package before installing anything.
+During an update the fans go to firmware control for a few seconds. Your
+settings are kept, and the window reopens by itself.
+
+Copies installed from source can check for updates, but must be updated the way
+they were installed. With Nix, update the flake instead. **Versions before
+1.9.0 have no updater**: install the newer package from
+[Releases](https://github.com/VanguardArts/frostbyte/releases) once. See the
+[changelog](CHANGELOG.md) for what changed.
 
 ## Uninstall
 
@@ -214,8 +237,10 @@ The color theme is in `~/.config/FrostByte`, and logs are in
 
 ## Privacy
 
-FrostByte makes no network connections and has no telemetry. Settings and logs
-stay on the laptop, in the places listed under [Uninstall](#uninstall).
+FrostByte has no telemetry. Its only network connection is to GitHub, for
+updates: when you ask for one, or every six hours if you choose automatic
+updates. GitHub then sees your IP address, as with any download; nothing about
+you or your laptop is sent. Settings and logs stay on the laptop, in the places listed under [Uninstall](#uninstall).
 
 ## Supported hardware
 

@@ -30,6 +30,7 @@ Rules this file keeps:
 
 import math
 import os
+import re
 import shlex
 import sys
 import time
@@ -39,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PyQt6.QtCore import (
     QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool,
-    QTimer, pyqtSignal,
+    QProcess, QTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
     QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath,
@@ -212,6 +213,16 @@ def rule():
     return f
 
 
+def installed_version():
+    """Version of the files on disk, which an update may have replaced."""
+    try:
+        with open(fb.__file__, encoding="utf-8") as fh:
+            return re.search(r'^FROSTBYTE_VERSION = "(.+)"', fh.read(),
+                             re.M).group(1)
+    except (OSError, AttributeError):
+        return None
+
+
 def temp_color(value, limit, normal):
     if value is None:
         return T["faint"]
@@ -251,13 +262,14 @@ class DemoBackend:
             "battery_calibration": False, "usb_charging": 20,
             "lcd_override": True, "boot_animation_sound": False,
             "keyboard": True, "profile_manager": None,
+            "update": {"state": "idle"},
             "config": {
                 "manual_cpu": 55, "manual_gpu": 45,
                 "cpu_curve": [list(p) for p in DEFAULT_CURVES["cpu"]],
                 "gpu_curve": [list(p) for p in DEFAULT_CURVES["gpu"]],
                 "profile_ac": "balanced", "profile_battery": "quiet",
                 "follow_power_source": True, "cpu_crit": 95, "gpu_crit": 88,
-                "lighting": None},
+                "lighting": None, "update_mode": "manual"},
         }
 
     def temps(self, t):
@@ -290,6 +302,10 @@ class DemoBackend:
             c.update(cpu_crit=req["cpu"], gpu_crit=req["gpu"])
         elif cmd == "set_device":
             s[req["name"]] = req["value"]
+        elif cmd == "set_update_mode":
+            c["update_mode"] = req["mode"]
+        elif cmd == "check_update":
+            s["update"] = {"state": "current"}
         elif cmd == "set_keyboard":
             c["lighting"] = {k: v for k, v in req.items() if k != "cmd"}
         elif cmd == "set_follow_power":
@@ -1555,7 +1571,7 @@ class Settings(Page):
         super().__init__("Settings", link)
         self.lay.setContentsMargins(0, 22, 0, 0)
         self.head.setContentsMargins(26, 0, 26, 0)
-        area = QScrollArea()
+        area = self.area = QScrollArea()
         area.setWidgetResizable(True)
         area.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1614,6 +1630,22 @@ class Settings(Page):
              "at this temperature.", self.cpu_crit),
             ("Graphics", "The same, for the graphics card.", self.gpu_crit)])
 
+        self.updates = Segmented((("auto", "Automatic"), ("manual", "Manual"),
+                                  ("off", "Off")))
+        self.updates.picked.connect(
+            lambda k: link.send(cmd="set_update_mode", mode=k))
+        self.mode_note = label("", "muted", wrap=True)
+        self.update_note = label("", "muted", wrap=True)
+        self.update_note.setTextFormat(Qt.TextFormat.MarkdownText)
+        self.update_note.setOpenExternalLinks(True)
+        self.update_button = QPushButton("Check now")
+        self.update_button.clicked.connect(self._update)
+        self.update_action = "check_update"
+        self._section("Updates", [
+            ("New versions", self.mode_note, self.updates),
+            (f"FrostByte {fb.FROSTBYTE_VERSION}", self.update_note,
+             self.update_button)])
+
         swatches = QWidget()
         sl = QHBoxLayout(swatches)
         sl.setContentsMargins(0, 0, 0, 0)
@@ -1649,6 +1681,47 @@ class Settings(Page):
             lay.addLayout(row)
         self.body.addWidget(box)
 
+    MODE_NOTES = {
+        "auto": "Checks GitHub every six hours and installs new versions by "
+                "itself.",
+        "manual": "Connects to GitHub only when you press Check now.",
+        "off": "Never checks for new versions.",
+    }
+
+    def _update(self):
+        self.update_button.setEnabled(False)
+        self.link.send(cmd=self.update_action)
+
+    def _sync_update(self, mode, u):
+        state, version = u.get("state"), u.get("version")
+        self.updates.set_value(mode)
+        self.mode_note.setText(self.MODE_NOTES.get(mode, ""))
+        # An update that failed to install can be tried again.
+        ready = state in ("available", "error") and version and \
+            u.get("installable")
+        self.update_action = "install_update" if ready else "check_update"
+        self.update_button.setText(f"Install {version}" if ready
+                                   else "Check now")
+        self.update_button.setEnabled(mode != "off"
+                                      and state not in fb.UPDATE_BUSY)
+        text = {"checking": "Looking for a new version.",
+                "downloading": f"Downloading {version}: "
+                               f"{u.get('progress', 0) * 100:.0f}%",
+                "installing": f"Installing {version}. The fans go to firmware "
+                              "control for a moment.",
+                "current": "This is the latest version.",
+                "updated": f"Updated to {version}.",
+                "error": f"That didn't work: {u.get('error')}."}.get(state, "")
+        if state == "available":
+            notes = re.sub(r"^#+ (.*)$", r"**\1**", u.get("notes", ""),
+                           flags=re.M)
+            text = f"Version {version} is available. " + (
+                "" if ready else "This copy wasn't installed from a package, "
+                f"so get it from the [Releases page]({fb.RELEASES_URL}). "
+                ) + "\n\n" + notes
+        if text != self.update_note.text():
+            self.update_note.setText(text)
+
     def _calibrate(self):
         if not self.calibrating and QMessageBox.question(
                 self, "Calibrate the battery",
@@ -1675,6 +1748,7 @@ class Settings(Page):
         for name, w in self.switches.items():
             w.setChecked(bool(s.get(name)))
         self.usb.set_value(str(s.get("usb_charging")))
+        self._sync_update(c.get("update_mode", "manual"), s.get("update", {}))
         self.calibrating = bool(s.get("battery_calibration"))
         self.calibrate.setText("Stop" if self.calibrating else "Start")
         self.calibrate_note.setText(
@@ -1795,6 +1869,11 @@ class MainWindow(QMainWindow):
             self.nav.addButton(b, i)
             nav.addWidget(b)
         nav.addStretch(1)
+        self.update_nav = QPushButton()
+        self.update_nav.setObjectName("primary")
+        self.update_nav.clicked.connect(self._show_update)
+        self.update_nav.hide()
+        nav.addWidget(self.update_nav)
         self.state = label("Connecting\N{HORIZONTAL ELLIPSIS}", "muted", wrap=True)
         self.state.setContentsMargins(10, 0, 0, 0)
         nav.addWidget(self.state)
@@ -1815,6 +1894,11 @@ class MainWindow(QMainWindow):
         self.nav.button(i).setChecked(True)
         self.stack.setCurrentIndex(i)
         self._pace()
+
+    def _show_update(self):
+        self.go(self.pages.index(self.settings))
+        self.settings.area.ensureWidgetVisible(self.settings.update_button,
+                                               0, 120)
 
     def _pace(self):
         """Poll only what is on screen; nvidia-smi keeps the dGPU awake."""
@@ -1880,6 +1964,24 @@ class MainWindow(QMainWindow):
         else:
             self._banner("")
         self.state.setText("Demo data" if self.demo else "Service running")
+        new = s.get("update", {})
+        self.update_nav.setText(f"Update to {new.get('version')}")
+        self.update_nav.setVisible(new.get("state") == "available"
+                               and s["config"].get("update_mode") != "off")
+        if s["daemon_version"] != fb.FROSTBYTE_VERSION:
+            self._restart_if_replaced(s["daemon_version"])
+
+    def _restart_if_replaced(self, version):
+        """After an update this window still runs the old code: start anew,
+        but never over unsaved changes."""
+        if self.demo or installed_version() != version or \
+                self.curves.dirty() or self.keyboard.dirty:
+            return
+        self.timer.stop()
+        self.server.close()         # so the new window doesn't just wake us
+        QProcess.startDetached(sys.executable, [os.path.abspath(__file__),
+                                                "--show"])
+        QApplication.instance().quit()
 
     def on_lost(self, _why):
         self.stack.setEnabled(False)

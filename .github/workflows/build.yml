@@ -54,6 +54,10 @@ jobs:
         run: |
           ./packaging/build-deb.sh
           ls -la dist/*.deb
+      - name: Let an older installed version update itself to this one
+        run: |
+          sudo apt-get update -qq
+          sudo python3 tests/real_update.py dist/*.deb
       - uses: actions/upload-artifact@v6
         with:
           name: frostbyte-deb
@@ -67,10 +71,14 @@ jobs:
         run: ./packaging/build-rpm.sh
       - name: The build must not change the checkout
         run: git diff --exit-code
+      - name: Install it on Fedora the way the updater does
+        run: |
+          docker run --rm -v "$PWD":/src:ro registry.fedoraproject.org/fedora:latest sh -c \
+            'dnf install -y -q python3 && python3 /src/tests/install_command.py rpm /src/dist/*.noarch.rpm'
       - name: Check that openSUSE can resolve the dependencies
         run: |
           docker run --rm -v "$PWD/dist":/dist:ro registry.opensuse.org/opensuse/tumbleweed sh -c \
-            'zypper -n --no-gpg-checks install --dry-run /dist/*.noarch.rpm'
+            'zypper -n install --dry-run --allow-unsigned-rpm /dist/*.noarch.rpm'
       - uses: actions/upload-artifact@v6
         with:
           name: frostbyte-rpm
@@ -84,6 +92,10 @@ jobs:
         env:
           ARCH_IMAGE: ghcr.io/archlinux/archlinux:latest   # not Docker Hub: it limits CI
         run: ./packaging/build-pkg.sh
+      - name: Install it on Arch the way the updater does
+        run: |
+          docker run --rm -v "$PWD":/src:ro ghcr.io/archlinux/archlinux:latest sh -c \
+            'pacman -Syu --noconfirm --needed python >/dev/null && python3 /src/tests/install_command.py pacman /src/dist/*.pkg.tar.zst'
       - uses: actions/upload-artifact@v6
         with:
           name: frostbyte-arch
@@ -117,6 +129,14 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Sign the release for the updater
+        env:
+          UPDATE_KEY: ${{ secrets.FROSTBYTE_UPDATE_KEY }}
+        run: |
+          test "v$(grep -Po 'FROSTBYTE_VERSION = "\K[^"]+' common/frostbyte_common.py)" = "$GITHUB_REF_NAME"
+          (umask 077; printf '%s\n' "$UPDATE_KEY" > "$RUNNER_TEMP/key.pem")
+          python3 scripts/make_manifest.py artifacts notes.md "$RUNNER_TEMP/key.pem"
+          rm "$RUNNER_TEMP/key.pem"
       - uses: softprops/action-gh-release@v3
         with:
           name: FrostByte ${{ github.ref_name }}

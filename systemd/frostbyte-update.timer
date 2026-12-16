@@ -1,0 +1,12 @@
+[Unit]
+Description=FrostByte automatic updates (does nothing unless chosen in Settings)
+Documentation=https://github.com/VanguardArts/frostbyte
+
+[Timer]
+Unit=frostbyte-update@auto.service
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

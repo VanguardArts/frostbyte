@@ -3,6 +3,19 @@
 Versions follow [semantic versioning](https://semver.org/). Downloads are on
 the [Releases page](https://github.com/VanguardArts/frostbyte/releases).
 
+## 1.9.0 - 2026-12-16
+
+### Added
+- Updates from signed GitHub releases. In Settings, choose Automatic, Manual
+  (the default: only when you press Check now) or Off. `frostctl update` does
+  the same in a terminal. Works for the `.deb`, `.rpm` and Arch packages.
+- The app reopens by itself after an update, unless you have unsaved changes.
+
+### Changed
+- The packages now need `openssl`, which checks the signatures.
+
+Versions before 1.9.0 have no updater, so install this one by hand.
+
 ## 1.8.0 - 2026-12-16
 
 Includes 1.7.1, which was never published.

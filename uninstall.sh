@@ -16,7 +16,9 @@ say "Stopping daemon + key handler"
 systemctl disable --now frostbyte-daemon.service 2>/dev/null || true
 systemctl disable --now frostbyte-keyd.service 2>/dev/null || true
 rm -f /etc/systemd/system/frostbyte-daemon.service \
-      /etc/systemd/system/frostbyte-keyd.service
+      /etc/systemd/system/frostbyte-keyd.service \
+      /etc/systemd/system/frostbyte-update@.service \
+      /etc/systemd/system/frostbyte-update.timer
 systemctl daemon-reload
 
 say "Removing app files"

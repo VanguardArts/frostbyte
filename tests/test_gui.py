@@ -145,6 +145,41 @@ class Gui(unittest.TestCase):
         self.assertTrue(page.switches["battery_limiter"].isEnabled())
         self.assertTrue(self.w.nav.button(3).isHidden())
 
+    def test_updates(self):
+        page, b = self.page(self.w.settings), self.b
+        self.assertEqual(page.update_button.text(), "Check now")
+        b.s["update"] = {"state": "available", "version": "9.0.0",
+                         "notes": "### New\n- x", "installable": True}
+        self.until(lambda: page.update_button.text() == "Install 9.0.0")
+        self.assertFalse(self.w.update_nav.isHidden())
+        self.click(page.update_button)
+        self.until(lambda: b.sent)
+        self.click(page.updates.buttons["off"])
+        self.until(self.w.update_nav.isHidden)
+        self.assertFalse(page.update_button.isEnabled())
+        self.assertEqual(b.sent, [{"cmd": "install_update"},
+                                  {"cmd": "set_update_mode", "mode": "off"}])
+        b.s["update"]["installable"] = False
+        self.click(page.updates.buttons["manual"])
+        self.until(lambda: "Releases page" in page.update_note.text())
+        self.assertEqual(page.update_button.text(), "Check now")
+
+    def test_restarts_itself_once_updated(self):
+        w = self.w
+        w.demo, w.server = False, mock.Mock()
+        with mock.patch.object(g, "installed_version", return_value="9.0.0"), \
+                mock.patch.object(g.QProcess, "startDetached") as start, \
+                mock.patch.object(g.QApplication, "quit"):
+            self.b.s["daemon_version"] = "9.0.0"
+            w.keyboard.dirty = True                 # unsaved: wait
+            QTest.qWait(300)
+            start.assert_not_called()
+            w.keyboard.dirty = False
+            self.until(lambda: start.called)
+            QTest.qWait(300)
+            start.assert_called_once()
+        w.demo = True
+
     def test_keyboard_colors(self):
         page = self.page(self.w.keyboard)
         with mock.patch.object(g.QColorDialog, "getColor",

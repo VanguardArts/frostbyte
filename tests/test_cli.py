@@ -60,6 +60,15 @@ class Cli(unittest.TestCase):
         self.assertEqual((code, sent), (1, []))
         self.assertIn("not a color", out)
 
+    def test_update_waits_through_the_restart(self):
+        states = [{"update": {"state": "downloading"}}, fb.DaemonError("gone"),
+                  {"update": {"state": "updated", "version": "9.0.0"}}]
+        with mock.patch.object(fb, "get_status", side_effect=states), \
+                mock.patch.object(frostctl.time, "sleep"):
+            code, out, sent = self.run_cli("update", "install")
+        self.assertEqual((code, sent), (0, [{"cmd": "install_update"}]))
+        self.assertIn("Updated to FrostByte 9.0.0", out)
+
     def test_watch_outlives_a_daemon_restart(self):
         replies = [STATUS, STATUS, fb.DaemonError("gone"), STATUS,
                    KeyboardInterrupt]
