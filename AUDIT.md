@@ -31,9 +31,12 @@ Fixed in 1.8.0, with tests in `tests/`:
 - openSUSE package name, `build-rpm.sh` editing the spec, the Nix package, and the licence fields.
 - Everything in the last table below, in the daemon, `frostctl` and the GUI.
 
-Not yet confirmed on a real laptop: AMD temperatures (5), and changing the keyboard colours, battery calibration,
+Not yet confirmed on a real laptop: AMD temperatures (5), and changing battery calibration,
 USB charging, LCD overdrive and boot sound. Their current values read correctly on the AN517-54, but the driver's
 author reports that LCD overdrive didn't work on an AN515-57 and that calibration was never tried.
+
+Keyboard colours: the AN517-54 here accepts and reports them, but its keys are red only, so they are not confirmed
+on a colour keyboard. The firmware gives no way to tell the two types apart. Open: let the user hide the page.
 
 Nothing else from this audit is open. Line numbers refer to commit 7c2e7e3.
 

@@ -3,7 +3,7 @@ Version: 1.1.0-1
 Section: utils
 Priority: optional
 Architecture: all
-Maintainer: VanguardArts <VanguardArts@users.noreply.github.com>
+Maintainer: Vanguard Arts SRL <VanguardArts@users.noreply.github.com>
 Depends: dkms, kmod, python3, python3-pyqt6
 Recommends: linux-headers-generic
 Homepage: https://github.com/VanguardArts/frostbyte

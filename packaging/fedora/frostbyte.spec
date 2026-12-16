@@ -11,6 +11,7 @@ Release:        1%{?dist}
 Summary:        NitroSense/PredatorSense-style fan & thermal control for Acer laptops
 
 License:        GPL-3.0-or-later AND GPL-2.0-or-later
+Vendor:         Vanguard Arts SRL
 URL:            https://github.com/VanguardArts/frostbyte
 Source0:        %{name}-%{version}.tar.gz
 

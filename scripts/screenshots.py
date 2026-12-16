@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Redraw the README screenshots in docs/ from the demo laptop.
+"""Redraw the README screenshots in docs/screenshots/ from the demo laptop.
 
 Needs only PyQt6, no display. Run from anywhere: scripts/screenshots.py [dir]
 """
@@ -18,7 +18,8 @@ from PyQt6.QtGui import QFont                    # noqa: E402
 from PyQt6.QtTest import QTest                   # noqa: E402
 from PyQt6.QtWidgets import QApplication         # noqa: E402
 
-out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "docs")
+out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    ROOT, "docs", "screenshots")
 app = QApplication([])
 app.setStyle("Fusion")
 font = QFont()
@@ -32,7 +33,7 @@ now = time.monotonic()
 for i in range(g.HISTORY_SECONDS, 0, -1):
     win.overview.history.push(*demo.temps(-i), when=now - i)
 win.show()
-for i, name in enumerate(("screenshot", "curves", "graphics", "keyboard",
+for i, name in enumerate(("overview", "curves", "graphics", "keyboard",
                           "settings")):
     win.go(i)
     win.stack.setFocus()

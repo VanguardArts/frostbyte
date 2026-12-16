@@ -1522,9 +1522,11 @@ class Keyboard(Page):
             z.setEnabled(static or colored)
             z.update()
         self.note.setText(
-            "Click a zone to choose its color." if static else
-            "This effect uses one color. Click the keyboard to choose it."
-            if colored else "This effect uses its own colors.")
+            ("Click a zone to choose its color. " if static else
+            "This effect uses one color. Click the keyboard to choose it. "
+            if colored else "This effect uses its own colors. ")
+            + "Some laptops only have a red backlight, which can't change "
+            "color.")
         self.apply.setEnabled(self.dirty or self.saved is None)
         self.state.setText("" if self.saved or self.dirty else
                            "FrostByte hasn't changed this keyboard's lighting.")
@@ -1691,7 +1693,9 @@ class Settings(Page):
         self.gpu_crit.sync(c["gpu_crit"])
         self.about.setText(f"FrostByte {fb.FROSTBYTE_VERSION}, service "
                            f"{s['daemon_version']}, driver "
-                           f"{s['driver_version'] or 'not loaded'}")
+                           f"{s['driver_version'] or 'not loaded'}. "
+                           "Made by Vanguard Arts SRL, vanguardarts.vip"
+                           )
 
     def lost(self):
         pass

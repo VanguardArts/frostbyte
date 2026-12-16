@@ -1,4 +1,4 @@
-# Maintainer: VanguardArts <VanguardArts@users.noreply.github.com>
+# Maintainer: Vanguard Arts SRL <VanguardArts@users.noreply.github.com>
 # FrostByte — Arch Linux package (also suitable for the AUR).
 # Build with:  ./packaging/build-pkg.sh  (wraps makepkg in an Arch container)
 

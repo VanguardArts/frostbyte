@@ -9,12 +9,21 @@
 thermal profiles, fan curves and battery care for Acer Nitro & Predator
 laptops. Built for KDE Plasma (Kubuntu), works anywhere with Python + Qt6.
 
-![FrostByte dashboard](docs/screenshot.png)
-
 FrostByte was born on an **Acer Nitro AN517-54** running Kubuntu, after the
 existing tools proved buggy and silently lost their kernel driver on a kernel
 update. FrostByte is designed so that can't happen: the driver is a clean
 DKMS package that rebuilds itself on every kernel update.
+
+## Screenshots
+
+![Overview: temperatures, fan speeds and modes](docs/screenshots/overview.png)
+
+| | |
+|---|---|
+| ![Fan curves](docs/screenshots/curves.png) | ![Graphics card](docs/screenshots/graphics.png) |
+| ![Keyboard colors](docs/screenshots/keyboard.png) | ![Settings](docs/screenshots/settings.png) |
+
+*The current app, running on simulated data (`frostbyte --demo`).*
 
 ## Features
 
@@ -29,7 +38,8 @@ DKMS package that rebuilds itself on every kernel update.
   the mode key or in your desktop's power menu
 - 🔋 **Battery care** — stop charging at 80%, and battery calibration
 - ⌨ **Keyboard colors** — eight effects on four-zone RGB keyboards, restored
-  at every start
+  at every start. Some models, including some Nitro 5s, only have a red
+  backlight: they accept the setting but stay red
 - 🔌 **Laptop settings** — USB charging while off, LCD overdrive, keyboard
   light timeout, boot animation and sound (where the model supports them)
 - 🛟 **Safety override** — fans are forced to 100% only on *sustained*
@@ -103,6 +113,9 @@ produced by the correct toolchain.
 > **Image-based systems** (Bazzite, Fedora Silverblue and Kinoite) are not
 > supported: their read-only system image doesn't let DKMS install the driver.
 
+The packages run on 64-bit Intel and AMD laptops (amd64 / x86_64). Windows and
+macOS are not supported: FrostByte is built around a Linux kernel driver.
+
 ### From source (any distro)
 
 `install.sh` auto-detects your package manager (`apt`/`dnf`/`pacman`/`zypper`)
@@ -125,7 +138,7 @@ Either installer will:
 > go back any time: `sudo systemctl enable --now damx-daemon` after
 > uninstalling FrostByte.
 
-## Use
+## Usage
 
 ```bash
 frostbyte            # GUI (or find "FrostByte" in the app menu)
@@ -156,11 +169,6 @@ frostctl keyboard wave --speed 3 --direction left
 Fan speeds below 20% barely turn the fans, so FrostByte hands the fan to the
 firmware instead.
 
-| | |
-|---|---|
-| ![Fan curves](docs/curves.png) | ![Graphics card](docs/graphics.png) |
-| ![Keyboard colors](docs/keyboard.png) | ![Settings](docs/settings.png) |
-
 ### The NitroSense key
 
 Press the dedicated **N** key to show/hide FrostByte. A tiny root service
@@ -176,17 +184,38 @@ and set it in `/etc/frostbyte/frostbyte.conf` under `[hotkey] keycodes=`.
 
 Logs: `journalctl -u frostbyte-daemon -f` · Config: `/etc/frostbyte/frostbyte.conf`
 
+## Update
+
+Download the newer package from
+[Releases](https://github.com/VanguardArts/frostbyte/releases) and install it
+the same way. Your settings are kept. Then quit FrostByte from the tray and
+open it again. See the [changelog](CHANGELOG.md) for what changed.
+
 ## Uninstall
 
+| Installed from | Remove the app and driver |
+|---|---|
+| `.deb` | `sudo apt remove frostbyte` |
+| `.rpm` (Fedora, Nobara) | `sudo dnf remove frostbyte` |
+| `.rpm` (openSUSE) | `sudo zypper remove frostbyte` |
+| Arch package | `sudo pacman -R frostbyte` |
+| Source | `sudo ./uninstall.sh` (`KEEP_DRIVER=1` keeps the driver) |
+
+The fans go back to firmware control. `/etc/frostbyte` is kept: it holds your
+fan curves, safety limits and other settings, so copy
+`/etc/frostbyte/frostbyte.conf` first if you may want them again. To delete it:
+
 ```bash
-sudo apt purge frostbyte         # if installed from the .deb
-sudo dnf remove frostbyte        # if installed from the .rpm (Fedora/Nobara)
-sudo zypper remove frostbyte     # if installed from the .rpm (openSUSE)
-sudo pacman -R frostbyte         # if installed from the Arch package
-sudo ./uninstall.sh              # if installed from source
-                                 # KEEP_DRIVER=1 keeps the DKMS driver
-                                 # PURGE=1 also deletes /etc/frostbyte
+sudo rm -rf /etc/frostbyte      # or: sudo apt purge frostbyte
 ```
+
+The color theme is in `~/.config/FrostByte`, and logs are in
+`/var/log/frostbyte*.log`.
+
+## Privacy
+
+FrostByte makes no network connections and has no telemetry. Settings and logs
+stay on the laptop, in the places listed under [Uninstall](#uninstall).
 
 ## Supported hardware
 
@@ -215,7 +244,7 @@ Two optional, distribution-level tweaks make a large difference to idle heat:
    video (which pins a CPU core and drives up temperature):
 
    ```bash
-   sudo apt install intel-media-driver vainfo          # Debian/Ubuntu
+   sudo apt install intel-media-va-driver vainfo          # Debian/Ubuntu
    ```
 
    then in Firefox `about:config` set `media.hardware-video-decoding.enabled`
@@ -244,7 +273,13 @@ cooling: critical temps force 100%, and stopping the daemon returns control
 to the firmware. As with every project that talks to undocumented firmware
 methods (see credits), **use at your own risk**.
 
-## Credits & license
+## Contributing
+
+Bug reports and changes are welcome; start with
+[CONTRIBUTING.md](CONTRIBUTING.md). `make test` needs no root and touches no
+hardware. `make deb`, `make rpm` and `make pkg` build the packages.
+
+## Credits
 
 - Kernel driver: vendored [acer-wmi-linuwu](https://github.com/adityaruplaha/acer-wmi-linuwu)
   (GPL), itself merging [Linuwu-Sense](https://github.com/0x7375646F/Linuwu-Sense)
@@ -253,11 +288,15 @@ methods (see credits), **use at your own risk**.
 - Inspiration: [DAMX / Div-Acer-Manager-Max](https://github.com/PXDiv/Div-Acer-Manager-Max)
   and Acer's own NitroSense.
 
-FrostByte is free software under the **GNU GPL v3 or later** — see
-[LICENSE](LICENSE). The vendored driver keeps its own license
-(see [driver/acer-wmi-linuwu](driver/acer-wmi-linuwu)).
+## License
+
+[GPL-3.0-or-later](LICENSE) © 2026 [Vanguard Arts SRL](https://vanguardarts.vip/)
+and FrostByte contributors. The vendored driver keeps its own license,
+GPL-2.0-or-later (see [driver/acer-wmi-linuwu](driver/acer-wmi-linuwu)).
 
 ## Vanguard Arts
 
+FrostByte is made by **Vanguard Arts SRL**.
+
 - **Website:** https://vanguardarts.vip/
-- **Support:** [https://vanguardarts.vip/contact](https://vanguardarts.vip/contact)
+- **Contact and support:** https://vanguardarts.vip/contact

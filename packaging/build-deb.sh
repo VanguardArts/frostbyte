@@ -69,7 +69,7 @@ done
 install -m644 "$here/etc/frostbyte.conf"        "$STAGE/usr/share/frostbyte/"
 
 # --- docs ---------------------------------------------------------------------
-install -m644 "$here/README.md" "$STAGE/usr/share/doc/frostbyte/"
+install -m644 "$here/README.md" "$here/CHANGELOG.md" "$STAGE/usr/share/doc/frostbyte/"
 install -m644 "$here/packaging/debian/copyright" "$STAGE/usr/share/doc/frostbyte/"
 
 # --- vendored kernel driver source for DKMS -----------------------------------
