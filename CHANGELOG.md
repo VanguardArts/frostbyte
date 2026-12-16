@@ -3,7 +3,7 @@
 Versions follow [semantic versioning](https://semver.org/). Downloads are on
 the [Releases page](https://github.com/VanguardArts/frostbyte/releases).
 
-## 1.9.0 - 2026-12-16
+## 1.9.0 - 2026-12-17
 
 ### Added
 - Updates from signed GitHub releases. In Settings, choose Automatic, Manual
