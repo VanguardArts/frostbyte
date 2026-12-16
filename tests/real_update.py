@@ -36,7 +36,8 @@ release = os.path.join(work, "release")
 os.mkdir(release)
 shutil.copy(new, release)
 for name in ("x.noarch.rpm", "x.pkg.tar.zst"):
-    open(os.path.join(release, name), "w").close()
+    with open(os.path.join(release, name), "w", encoding="utf-8") as fh:
+        fh.write("not used on this machine")
 key = os.path.join(work, "key.pem")
 run("openssl", "genpkey", "-algorithm", "ed25519", "-out", key)
 public = run("openssl", "pkey", "-in", key, "-pubout",
