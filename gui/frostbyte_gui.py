@@ -16,1177 +16,1761 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 #
-"""FrostByte GUI - NitroSense-style dashboard for the FrostByte daemon."""
+"""FrostByte GUI - dashboard for the FrostByte daemon.
+
+Options:
+    --demo   run against a simulated laptop (no daemon, no hardware access)
+    --show   if FrostByte is already running, show it instead of toggling it
+
+Rules this file keeps:
+  * the daemon is never called from the GUI thread (a slow reply can't freeze it)
+  * updating a control from daemon status never sends a command back
+  * nothing polls while the window is hidden
+"""
 
 import math
 import os
 import shlex
 import sys
+import time
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PyQt6.QtCore import (
-    QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSettings, QSize, Qt,
-    QTimer, pyqtProperty, pyqtSignal, QObject,
+    QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool,
+    QTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QAction, QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter,
-    QPainterPath, QPen, QPixmap, QPolygonF,
+    QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath,
+    QPen,
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider,
-    QSpinBox, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QToolButton,
-    QVBoxLayout, QWidget,
+    QAbstractButton, QApplication, QButtonGroup, QFileDialog, QFrame,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+    QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-import frostbyte_common as fb
-import frostbyte_gpu as fb_gpu
+try:
+    import frostbyte_common as fb
+    import frostbyte_gpu as fb_gpu
+except ModuleNotFoundError:      # running from a source checkout
+    sys.path.insert(0, os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "common"))
+    import frostbyte_common as fb
+    import frostbyte_gpu as fb_gpu
 
-SINGLE_INSTANCE_NAME = f"frostbyte-gui-{os.getuid()}"
+DEG = "\N{DEGREE SIGN}"
+DASH = "\N{EN DASH}"
+INSTANCE = f"frostbyte-gui-{os.getuid()}"
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "frostbyte.svg")
+HISTORY_SECONDS = 300
+GAUGE_MAX_RPM = 7000.0
 
-# --- Themes (dark mode only) -------------------------------------------------
-# accent = primary highlight, accent2 = secondary (GPU), danger = warnings/MAX
+# Curves the daemon ships with, used by "Restore defaults".
+DEFAULT_CURVES = {
+    "cpu": [[40, 20], [55, 30], [65, 45], [75, 65], [85, 85], [93, 100]],
+    "gpu": [[40, 20], [55, 35], [65, 55], [75, 75], [85, 100]],
+}
+
+# Thermal profiles from coolest/quietest to fastest/hottest.
+PROFILES = (
+    ("low-power", "Low power"), ("quiet", "Quiet"), ("balanced", "Balanced"),
+    ("balanced-performance", "Balanced performance"),
+    ("performance", "Performance"),
+)
+
+# --- Themes ------------------------------------------------------------------
+# Each theme is two data colours (CPU, GPU). Surfaces are derived from the
+# first so every theme has the same contrast.
 THEMES = {
-    "nitro": {
-        "label": "Nitro Red",
-        "accent": "#ff3b47", "accent2": "#ffb84d",
-        "bg": "#100a0c", "card": "#1b1114", "edge": "#331920",
-        "text": "#eeddde", "muted": "#947279", "danger": "#ff8a5c",
-    },
-    "ember": {
-        "label": "Ember",
-        "accent": "#ffb02e", "accent2": "#ff6b4a",
-        "bg": "#110d08", "card": "#1c1510", "edge": "#33261a",
-        "text": "#ede2d2", "muted": "#9a8874", "danger": "#ff5964",
-    },
-    "solar": {
-        "label": "Solar Yellow",
-        "accent": "#ffd60a", "accent2": "#ff9f1c",
-        "bg": "#121008", "card": "#1d190f", "edge": "#3a3016",
-        "text": "#efe6cf", "muted": "#9c906d", "danger": "#ff5964",
-    },
-    "volt": {
-        "label": "Volt Green",
-        "accent": "#46d369", "accent2": "#5ecbff",
-        "bg": "#0b0f08", "card": "#131a10", "edge": "#263317",
-        "text": "#e4ecd8", "muted": "#81937a", "danger": "#ff5964",
-    },
-    "glacier": {
-        "label": "Glacier (default)",
-        "accent": "#5ecbff", "accent2": "#9dff70",
-        "bg": "#0b0e14", "card": "#151a23", "edge": "#232a36",
-        "text": "#d7dde6", "muted": "#7d8794", "danger": "#ff5964",
-    },
-    "abyss": {
-        "label": "Abyss Indigo",
-        "accent": "#818cf8", "accent2": "#38bdf8",
-        "bg": "#0a0b14", "card": "#14162a", "edge": "#272b47",
-        "text": "#dfe2f2", "muted": "#7e84a8", "danger": "#ff5964",
-    },
-    "ultraviolet": {
-        "label": "Ultraviolet",
-        "accent": "#a78bfa", "accent2": "#f472b6",
-        "bg": "#0d0a14", "card": "#171126", "edge": "#2b2142",
-        "text": "#e5dff0", "muted": "#897ea6", "danger": "#ff5964",
-    },
+    "nitro": ("Nitro Red", "#ff6b6f", "#ffc46b"),
+    "ember": ("Ember", "#ffb454", "#ff8066"),
+    "solar": ("Solar Yellow", "#f5d547", "#ff9f5a"),
+    "volt": ("Volt Green", "#6bd98a", "#74c7f5"),
+    "glacier": ("Glacier", "#7fd0f5", "#b5e48c"),
+    "abyss": ("Abyss Indigo", "#97a3fb", "#5fc9ee"),
+    "ultraviolet": ("Ultraviolet", "#b79dfb", "#f58fc4"),
 }
 DEFAULT_THEME = "glacier"
-
-GAUGE_MAX_RPM = 7000.0
-AMBER = "#ffb84d"
-
-
-def _rgba(hexcolor, alpha):
-    h = hexcolor.lstrip("#")
-    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
-    return f"rgba({r},{g},{b},{alpha})"
+WARM, HOT = "#ffb454", "#ff6259"
+T = {}      # active palette
 
 
-def make_stylesheet(t):
-    """Build the full QSS stylesheet for a theme dict."""
+def load_theme(key):
+    _label, accent, accent2 = THEMES[key]
+    hue = QColor(accent).hslHueF()
+
+    def tone(sat, light):
+        return QColor.fromHslF(hue, sat, light).name()
+
+    T.update(key=key, cpu=accent, gpu=accent2,
+             side=tone(.20, .065), bg=tone(.18, .09), card=tone(.17, .125),
+             raised=tone(.16, .18), line=tone(.15, .22), faint=tone(.12, .42),
+             muted=tone(.14, .68), text=tone(.25, .94), ink=tone(.30, .08))
+
+
+def stylesheet():
     return f"""
-QMainWindow, QWidget {{ background: {t['bg']}; color: {t['text']};
-    font-family: 'Noto Sans', sans-serif; }}
-QFrame#card {{ background: {t['card']}; border: 1px solid {t['edge']};
-    border-radius: 12px; }}
-QLabel#big {{ font-size: 30px; font-weight: 700; }}
-QLabel#muted {{ color: {t['muted']}; }}
-QLabel#title {{ font-size: 13px; font-weight: 700; letter-spacing: 2px;
-    color: {t['muted']}; }}
-QPushButton {{ background: #1c2230; border: 1px solid {t['edge']};
-    border-radius: 8px; padding: 8px 14px; color: {t['text']}; }}
-QPushButton:hover {{ border-color: {t['accent']}; }}
-QPushButton:checked {{ background: {t['accent']}; color: #04121c;
-    font-weight: 700; }}
-QPushButton#tile {{ background: {_rgba(t['card'], 220)};
-    border: 1px solid {t['edge']}; border-radius: 10px;
-    padding: 8px 14px 8px 16px; font-weight: 600; text-align: left; }}
-QPushButton#tile:hover {{ border-color: {t['accent']}; }}
-QPushButton#tile:checked {{ border: 2px solid {t['accent']};
-    background: {_rgba(t['accent'], 34)}; color: {t['text']}; }}
-QPushButton#danger:checked {{ background: {t['danger']}; color: white;
-    border-color: {t['danger']}; }}
-QPushButton#stepper {{ background: #1c2230; border: 1px solid {t['edge']};
-    border-radius: 8px; padding: 0; font-size: 16px; font-weight: 700;
-    color: {t['text']}; }}
-QPushButton#stepper:hover {{ border-color: {t['accent']};
-    color: {t['accent']}; }}
-QPushButton#stepper:pressed {{ background: {t['accent']};
-    color: #04121c; }}
-QSlider::groove:horizontal {{ height: 6px; background: #232a36;
-    border-radius: 3px; }}
-QSlider::handle:horizontal {{ width: 18px; height: 18px; margin: -7px 0;
-    border-radius: 9px; background: {t['accent']}; }}
-QSlider::sub-page:horizontal {{ background: {t['accent']}; border-radius: 3px; }}
-QSlider:disabled::handle:horizontal {{ background: #3a4250; }}
-QTableWidget {{ background: {t['card']}; gridline-color: {t['edge']};
-    border: 1px solid {t['edge']}; border-radius: 8px; }}
-QHeaderView::section {{ background: #1c2230; color: {t['muted']};
-    border: none; padding: 4px; }}
-QCheckBox {{ spacing: 8px; }}
-QCheckBox::indicator {{ width: 18px; height: 18px; }}
-QSpinBox {{ background: #1c2230; border: 1px solid {t['edge']};
-    border-radius: 6px; padding: 4px 20px 4px 8px; min-height: 26px;
-    selection-background-color: {t['accent']}; }}
-QSpinBox::up-button {{ subcontrol-origin: border;
-    subcontrol-position: top right; width: 20px; height: 13px;
-    background: #232a36; border: none; border-left: 1px solid {t['edge']};
-    border-bottom: 1px solid {t['edge']}; border-top-right-radius: 5px; }}
-QSpinBox::down-button {{ subcontrol-origin: border;
-    subcontrol-position: bottom right; width: 20px; height: 13px;
-    background: #232a36; border: none; border-left: 1px solid {t['edge']};
-    border-bottom-right-radius: 5px; }}
-QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
-    background: #2e3746; }}
-QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{
-    background: {t['accent']}; }}
-QSpinBox::up-arrow {{ width: 0; height: 0;
-    border-left: 5px solid transparent; border-right: 5px solid transparent;
-    border-bottom: 6px solid {t['text']}; }}
-QSpinBox::up-arrow:hover {{ border-bottom-color: {t['accent']}; }}
-QSpinBox::down-arrow {{ width: 0; height: 0;
-    border-left: 5px solid transparent; border-right: 5px solid transparent;
-    border-top: 6px solid {t['text']}; }}
-QSpinBox::down-arrow:hover {{ border-top-color: {t['accent']}; }}
-QToolButton#adv {{ color: {t['muted']}; border: none; font-weight: 700;
-    letter-spacing: 1px; padding: 8px 4px; text-align: left; }}
-QToolButton#adv:hover {{ color: {t['accent']}; }}
-QLabel#gpuval {{ font-size: 20px; font-weight: 700; color: {t['accent']}; }}
+QWidget {{ color: {T['text']}; font-size: 14px; }}
+QMainWindow, QWidget#page, QScrollArea, QWidget#scrolled {{ background: {T['bg']}; border: 0; }}
+QWidget#side {{ background: {T['side']}; }}
+QFrame#card {{ background: {T['card']}; border-radius: 14px; }}
+QFrame#rule {{ background: {T['line']}; max-height: 1px; border: 0; }}
+QLabel {{ background: transparent; }}
+QLabel#brand {{ font-size: 18px; font-weight: 600; }}
+QLabel#h1 {{ font-size: 24px; font-weight: 600; }}
+QLabel#h2 {{ font-size: 15px; font-weight: 600; }}
+QLabel#muted {{ color: {T['muted']}; font-size: 13px; }}
+QLabel#stat {{ font-size: 30px; font-weight: 300; }}
+QLabel#banner {{ background: {HOT}; color: #1d0605; font-weight: 600; padding: 10px 24px; }}
+QLabel#toast {{ background: {T['raised']}; padding: 10px 24px; }}
+QPushButton {{ background: {T['raised']}; border: 1px solid transparent;
+    border-radius: 9px; padding: 8px 16px; min-height: 20px; }}
+QPushButton:hover {{ background: {T['line']}; }}
+QPushButton:focus {{ border-color: {T['cpu']}; }}
+QPushButton:disabled {{ color: {T['faint']}; background: {T['card']}; border-color: {T['line']}; }}
+QPushButton#primary {{ background: {T['cpu']}; color: {T['ink']}; font-weight: 600; }}
+QPushButton#primary:hover {{ background: {QColor(T['cpu']).lighter(112).name()}; }}
+QPushButton#primary:focus {{ border-color: {T['text']}; }}
+QPushButton#primary:disabled {{ background: {T['raised']}; color: {T['faint']}; }}
+QPushButton#nav {{ background: transparent; text-align: left; color: {T['muted']};
+    padding: 9px 14px; font-size: 15px; }}
+QPushButton#nav:hover {{ color: {T['text']}; background: {T['bg']}; }}
+QPushButton#nav:focus {{ border-color: {T['faint']}; }}
+QPushButton#nav:checked {{ color: {T['text']}; background: {T['raised']}; font-weight: 600; }}
+QFrame#tray {{ background: {T['bg']}; border-radius: 11px; }}
+QPushButton#seg {{ background: transparent; color: {T['muted']}; padding: 7px 14px; }}
+QPushButton#seg:hover {{ color: {T['text']}; }}
+QPushButton#seg:focus {{ border-color: {T['faint']}; }}
+QPushButton#seg:checked {{ background: {T['cpu']}; color: {T['ink']}; font-weight: 600; }}
+QPushButton#seg:checked:focus {{ border-color: {T['text']}; }}
+QPushButton#seg[alt="true"]:checked {{ background: {T['gpu']}; }}
+QPushButton#step {{ padding: 0; font-size: 17px; }}
+QSlider {{ min-height: 26px; background: transparent; }}
+QSlider::groove:horizontal {{ height: 6px; background: {T['line']}; border-radius: 3px; }}
+QSlider::sub-page:horizontal {{ background: {T['cpu']}; border-radius: 3px; }}
+QSlider#gpu::sub-page:horizontal {{ background: {T['gpu']}; }}
+QSlider::handle:horizontal {{ width: 18px; height: 18px; margin: -6px 0; border-radius: 9px;
+    background: {T['text']}; }}
+QSlider::handle:horizontal:focus {{ background: {T['cpu']}; }}
+QSlider::sub-page:horizontal:disabled, QSlider#gpu::sub-page:horizontal:disabled {{ background: {T['faint']}; }}
+QLineEdit {{ background: {T['bg']}; border: 1px solid {T['line']}; border-radius: 9px;
+    padding: 8px 12px; min-height: 20px; selection-background-color: {T['cpu']};
+    selection-color: {T['ink']}; }}
+QLineEdit:focus {{ border-color: {T['cpu']}; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {T['line']}; border-radius: 3px; min-height: 40px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QMenu {{ background: {T['card']}; border: 1px solid {T['line']}; padding: 6px; }}
+QMenu::item {{ padding: 7px 22px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {T['raised']}; }}
+QToolTip {{ background: {T['raised']}; color: {T['text']}; border: 0; padding: 6px; }}
 """
 
-STYLESHEET = make_stylesheet(THEMES[DEFAULT_THEME])
+
+# --- Small helpers -------------------------------------------------------------
+
+def ui_font(px, weight=QFont.Weight.Normal):
+    f = QFont(QApplication.font())
+    f.setPixelSize(int(px))
+    f.setWeight(weight)
+    return f
 
 
-def temp_color(t, theme):
-    if t is None:
-        return theme["muted"]
-    if t >= 85:
-        return theme["danger"]
-    if t >= 72:
-        return AMBER
-    return theme["text"]
+def alpha(color, a):
+    c = QColor(color)
+    c.setAlpha(a)
+    return c
 
 
-def icon_pixmap(kind, color, size=26):
-    """Draw a small line icon (no font/emoji dependency)."""
-    dpr = 2
-    pm = QPixmap(size * dpr, size * dpr)
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(QColor(color), 2.0, Qt.PenStyle.SolidLine,
-               Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
-    if kind == "auto":           # two opposing arrows
-        p.drawLine(6, 10, 19, 10)
-        p.drawLine(19, 10, 15, 7)
-        p.drawLine(19, 10, 15, 13)
-        p.drawLine(20, 16, 7, 16)
-        p.drawLine(7, 16, 11, 13)
-        p.drawLine(7, 16, 11, 19)
-    elif kind == "curve":        # rising polyline with end dots
-        p.drawPolyline([QPointF(5, 19), QPointF(11, 15),
-                        QPointF(16, 10), QPointF(21, 6)])
-        p.setBrush(QColor(color))
-        p.drawEllipse(QPointF(5, 19), 2.2, 2.2)
-        p.drawEllipse(QPointF(21, 6), 2.2, 2.2)
-    elif kind == "manual":       # three faders
-        for y, kx in ((7, 10), (13, 16), (19, 9)):
-            p.drawLine(5, y, 21, y)
-            p.setBrush(QColor(color))
-            p.drawEllipse(QPointF(kx, y), 2.6, 2.6)
-    elif kind == "max":          # triple chevron up
-        for y in (18, 12, 6):
-            p.drawPolyline([QPointF(7, y), QPointF(13, y - 3),
-                            QPointF(19, y)])
-    p.end()
-    return QIcon(pm)
+def label(text="", name=None, wrap=False):
+    w = QLabel(text)
+    if name:
+        w.setObjectName(name)
+    w.setWordWrap(wrap)
+    return w
 
 
-class DaemonBridge(QObject):
-    """Polls the daemon on a timer and emits status dicts."""
+def card(margins=(22, 18, 22, 18), spacing=12):
+    f = QFrame()
+    f.setObjectName("card")
+    lay = QVBoxLayout(f)
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    return f, lay
+
+
+def rule():
+    f = QFrame()
+    f.setObjectName("rule")
+    f.setFixedHeight(1)
+    return f
+
+
+def temp_color(value, limit, normal):
+    if value is None:
+        return T["faint"]
+    if limit and value >= limit:
+        return HOT
+    if limit and value >= limit - 10:
+        return WARM
+    return normal
+
+
+def curve_at(points, temp):
+    """Same interpolation as the daemon's evaluate_curve()."""
+    if temp is None or len(points) < 2:
+        return None
+    if temp <= points[0][0]:
+        return points[0][1]
+    for (t0, p0), (t1, p1) in zip(points, points[1:]):
+        if temp <= t1:
+            return round(p0 + (temp - t0) / max(1, t1 - t0) * (p1 - p0))
+    return points[-1][1]
+
+
+# --- Backends --------------------------------------------------------------------
+
+class DemoBackend:
+    """Simulated laptop for --demo, screenshots and UI tests."""
+
+    def __init__(self):
+        self.t0 = time.time()
+        self.cpu, self.gpu = 64.0, 55.0
+        self.s = {
+            "daemon_version": fb.FROSTBYTE_VERSION, "driver_present": True,
+            "driver_name": "demo", "driver_version": "demo",
+            "fan_setting": [0, 0], "mode": "auto", "safety_override": False,
+            "profile": "balanced", "profile_choices": [k for k, _ in PROFILES],
+            "ac_online": True, "battery_limiter": True, "backlight_timeout": True,
+            "config": {
+                "manual_cpu": 55, "manual_gpu": 45,
+                "cpu_curve": [list(p) for p in DEFAULT_CURVES["cpu"]],
+                "gpu_curve": [list(p) for p in DEFAULT_CURVES["gpu"]],
+                "profile_ac": "performance", "profile_battery": "quiet",
+                "follow_power_source": True, "cpu_crit": 95, "gpu_crit": 88},
+        }
+
+    def temps(self, t):
+        return (68 + 11 * math.sin(t / 37) + 4 * math.sin(t / 7.3),
+                59 + 7 * math.sin(t / 51 + 1) + 1.5 * math.sin(t / 11))
+
+    def request(self, req):
+        s, c, cmd = self.s, self.s["config"], req["cmd"]
+        if cmd == "get_status":
+            self.cpu, self.gpu = self.temps(time.time() - self.t0)
+            duty = {"auto": (0, 0), "max": (100, 100),
+                    "manual": (c["manual_cpu"], c["manual_gpu"]),
+                    "curve": (curve_at(c["cpu_curve"], self.cpu),
+                              curve_at(c["gpu_curve"], self.gpu))}[s["mode"]]
+            real = [d or t - 20 for d, t in zip(duty, (self.cpu, self.gpu))]
+            s.update(cpu_temp=round(self.cpu), gpu_temp=round(self.gpu),
+                     fan_setting=list(duty), cpu_rpm=int(1200 + real[0] * 48),
+                     gpu_rpm=int(1250 + real[1] * 50))
+            return {"ok": True, "status": dict(s, config=dict(c))}
+        if cmd == "set_mode":
+            s["mode"] = req["mode"]
+        elif cmd == "set_fans":
+            s["mode"] = "manual"
+            c.update(manual_cpu=req["cpu"], manual_gpu=req["gpu"])
+        elif cmd == "set_profile":
+            s["profile"] = req["profile"]
+        elif cmd == "set_curve":
+            c[req["which"] + "_curve"] = req["points"]
+        elif cmd == "set_crit":
+            c.update(cpu_crit=req["cpu"], gpu_crit=req["gpu"])
+        elif cmd == "set_limiter":
+            s["battery_limiter"] = req["enabled"]
+        elif cmd == "set_backlight_timeout":
+            s["backlight_timeout"] = req["enabled"]
+        elif cmd == "set_follow_power":
+            c["follow_power_source"] = req["enabled"]
+        return {"ok": True}
+
+    @staticmethod
+    def gpu_info():
+        return ({"name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+                 "temperature.gpu": "59", "clocks.sm": "1485",
+                 "clocks.mem": "6000", "power.draw": "41.20",
+                 "power.limit": "70.00", "utilization.gpu": "63",
+                 "memory.used": "2310", "memory.total": "4096"},
+                [{"pid": "48211", "name": "/usr/bin/blender", "mem": "1904"},
+                 {"pid": "50377", "name": "/usr/bin/llama-server", "mem": "398"}])
+
+
+class DaemonBackend:
+    @staticmethod
+    def request(req):
+        # The daemon may spend up to 3 s in nvidia-smi before it answers.
+        return fb.request(req, timeout=5.0)
+
+    @staticmethod
+    def gpu_info():
+        status = fb_gpu.gpu_status()
+        return status, (fb_gpu.gpu_processes() if status else [])
+
+
+class _Job(QRunnable):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        self.fn()
+
+
+class Link(QObject):
+    """Talks to the backend from worker threads; results arrive as signals."""
     status = pyqtSignal(dict)
-    lost = pyqtSignal()
+    lost = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    gpu = pyqtSignal(object, list)
+    _polled = pyqtSignal()
+    _gpu_polled = pyqtSignal()
+
+    def __init__(self, backend):
+        super().__init__()
+        self.backend = backend
+        self.commands = QThreadPool(self)
+        self.commands.setMaxThreadCount(1)     # keeps commands in order
+        self.gpu_pool = QThreadPool(self)
+        self.gpu_pool.setMaxThreadCount(1)
+        self._busy = self._gpu_busy = False
+        self._polled.connect(lambda: setattr(self, "_busy", False))
+        self._gpu_polled.connect(lambda: setattr(self, "_gpu_busy", False))
+
+    def poll(self):
+        if self._busy:
+            return
+        self._busy = True
+
+        def job():
+            try:
+                self.status.emit(self.backend.request({"cmd": "get_status"})["status"])
+            except fb.DaemonError as exc:
+                self.lost.emit(str(exc))
+            finally:
+                self._polled.emit()
+        self.commands.start(_Job(job))
+
+    def send(self, **req):
+        def job():
+            try:
+                self.backend.request(req)
+            except fb.DaemonError as exc:
+                self.failed.emit(str(exc))
+        self.commands.start(_Job(job))
+        QTimer.singleShot(60, self.poll)
+
+    def poll_gpu(self):
+        if self._gpu_busy:
+            return
+        self._gpu_busy = True
+
+        def job():
+            try:
+                self.gpu.emit(*self.backend.gpu_info())
+            finally:
+                self._gpu_polled.emit()
+        self.gpu_pool.start(_Job(job))
+
+    def close(self):
+        self.commands.waitForDone(1500)
+        self.gpu_pool.waitForDone(1500)
+
+
+# --- Controls ---------------------------------------------------------------------
+
+class Segmented(QFrame):
+    """One-of-n choice. `picked` fires for user clicks only."""
+    picked = pyqtSignal(str)
+
+    def __init__(self, items, alt=()):
+        super().__init__()
+        self.setObjectName("tray")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(2)
+        self.group = QButtonGroup(self)
+        self.buttons = {}
+        for key, text in items:
+            b = QPushButton(text)
+            b.setObjectName("seg")
+            b.setProperty("alt", key in alt)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c, k=key: self.picked.emit(k))
+            self.group.addButton(b)
+            self.buttons[key] = b
+            lay.addWidget(b, 1)
+
+    def set_value(self, key):
+        if key in self.buttons:
+            self.buttons[key].setChecked(True)
+
+
+class Switch(QAbstractButton):
+    """On/off switch. Connect to `clicked`, which only fires for the user."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.setCheckable(True)
+        self.setAccessibleName(name)
+        self.setFixedSize(48, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isChecked()
+        p.setOpacity(1 if self.isEnabled() else .4)
+        p.setPen(QPen(QColor(T["text"]), 1.5) if self.hasFocus()
+                 else Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["cpu"] if on else T["line"]))
+        p.drawRoundedRect(QRectF(1, 2, 46, 24), 12, 12)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["ink"] if on else T["muted"]))
+        p.drawEllipse(QPointF(35 if on else 13, 14), 8, 8)
+
+
+class Stepper(QWidget):
+    """- value + with a debounce, so holding the button sends one command."""
+    changed = pyqtSignal()
+
+    def __init__(self, name, lo, hi):
+        super().__init__()
+        self.lo, self.hi, self.value = lo, hi, lo
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.read = label()
+        self.read.setFixedWidth(54)
+        self.read.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.timer = QTimer(self, singleShot=True, interval=500)
+        self.timer.timeout.connect(self.changed)
+        for text, step, word in (("\N{MINUS SIGN}", -1, "Lower"),
+                                 ("+", 1, "Raise")):
+            b = QPushButton(text)
+            b.setObjectName("step")
+            b.setFixedSize(34, 34)
+            b.setAutoRepeat(True)
+            b.setAccessibleName(f"{word} {name}")
+            b.clicked.connect(lambda _c, d=step: self._bump(d))
+            if step > 0:
+                lay.addWidget(self.read)
+            lay.addWidget(b)
+
+    def _show(self):
+        self.read.setText(f"{self.value} {DEG}C")
+
+    def _bump(self, d):
+        self.value = max(self.lo, min(self.hi, self.value + d))
+        self._show()
+        self.timer.start()
+
+    def sync(self, value):
+        if not self.timer.isActive():
+            self.value = value
+            self._show()
+
+
+class ProfileTrack(QWidget):
+    """Thermal profiles as stops on one quiet-to-fast scale."""
+    picked = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
-        self.ok = False
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.poll)
-        self.timer.start(1000)
-        self.poll()
+        self.items, self.value, self.hover = [], None, -1
+        self.setMinimumHeight(82)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Thermal profile")
 
-    def poll(self):
-        try:
-            self.status.emit(fb.get_status(timeout=2.0))
-            self.ok = True
-        except fb.DaemonError:
-            if self.ok:
-                self.ok = False
-            self.lost.emit()
-
-
-class AngledFrame(QFrame):
-    """Panel with sci-fi cut corners (top-right + bottom-left)."""
-
-    def __init__(self, theme, cut=14, parent=None):
-        super().__init__(parent)
-        self.theme = theme
-        self.cut = cut
-
-    def set_theme(self, theme):
-        self.theme = theme
+    def sync(self, choices, value):
+        names = dict(PROFILES)
+        items = [p for p in PROFILES if p[0] in choices]
+        items += [(c, c.replace("-", " ").capitalize())
+                  for c in choices if c not in names]
+        self.items, self.value = items, value
+        self.setAccessibleDescription(names.get(value, value or "unknown"))
         self.update()
 
-    def paintEvent(self, _event):
-        t = self.theme
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = self.rect().adjusted(1, 1, -2, -2)
-        c = self.cut
-        path = QPainterPath()
-        path.moveTo(r.left(), r.top())
-        path.lineTo(r.right() - c, r.top())
-        path.lineTo(r.right(), r.top() + c)
-        path.lineTo(r.right(), r.bottom())
-        path.lineTo(r.left() + c, r.bottom())
-        path.lineTo(r.left(), r.bottom() - c)
-        path.closeSubpath()
-        p.fillPath(path, QColor(t["card"]))
-        p.setPen(QPen(QColor(t["edge"]), 1.5))
-        p.drawPath(path)
-        # accent notch on the top edge
-        p.setPen(QPen(QColor(t["accent"]), 2.5))
-        p.drawLine(r.left() + 14, r.top() + 1, r.left() + 52, r.top() + 1)
-        p.end()
+    def _x(self, i):
+        return (i + .5) * self.width() / max(1, len(self.items))
 
+    def _index(self, x):
+        return max(0, min(len(self.items) - 1,
+                          int(x / (self.width() / max(1, len(self.items))))))
 
-class GaugeWidget(QWidget):
-    """NitroSense-style circular gauge: tick ring + arc + big RPM readout."""
+    def _pick(self, i):
+        if self.items and 0 <= i < len(self.items):
+            self.value = self.items[i][0]
+            self.update()
+            self.picked.emit(self.value)
 
-    def __init__(self, title, theme, parent=None):
-        super().__init__(parent)
-        self.title = title
-        self.theme = theme
-        self._val = 0.0              # 0.0 .. 1.0, animated
-        self.rpm = None
-        self.temp = None
-        self.setting = None
-        self.anim = QPropertyAnimation(self, b"displayValue", self)
-        self.anim.setDuration(650)
-        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.setMinimumSize(240, 260)
+    def mousePressEvent(self, e):
+        self._pick(self._index(e.position().x()))
 
-    def _get(self):
-        return self._val
-
-    def _set(self, v):
-        self._val = v
+    def mouseMoveEvent(self, e):
+        self.hover = self._index(e.position().x())
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update()
 
-    displayValue = pyqtProperty(float, fget=_get, fset=_set)
-
-    def set_theme(self, theme):
-        self.theme = theme
+    def leaveEvent(self, _e):
+        self.hover = -1
         self.update()
 
-    def set_state(self, rpm, temp, setting):
-        if rpm is not None:
-            frac = rpm / GAUGE_MAX_RPM
+    def keyPressEvent(self, e):
+        step = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1}.get(e.key())
+        keys = [k for k, _ in self.items]
+        if step and self.value in keys:
+            self._pick(keys.index(self.value) + step)
         else:
-            frac = (setting or 0) / 100.0
-        self.rpm, self.temp, self.setting = rpm, temp, setting
-        self.anim.stop()
-        self.anim.setStartValue(self._val)
-        self.anim.setEndValue(max(0.0, min(1.0, frac)))
-        self.anim.start()
+            super().keyPressEvent(e)
 
-    def paintEvent(self, _event):
-        t = self.theme
+    def paintEvent(self, _e):
+        if not self.items:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        side = min(self.width(), self.height())
-        cx, cy = self.width() / 2.0, self.height() / 2.0 + 6
-        radius = side / 2.0 - 22
-        ticks = 48
-
-        # tick ring
-        for i in range(ticks):
-            deg = 225.0 - i * (270.0 / (ticks - 1))
-            a = math.radians(deg)
-            lit = (i / (ticks - 1)) <= self._val
-            arc_col = t["danger"] if self._val > 0.85 else t["accent"]
-            p.setPen(QPen(QColor(arc_col if lit else t["edge"]),
-                          3.0 if lit else 2.0))
-            x1 = cx + (radius - 9) * math.cos(a)
-            y1 = cy - (radius - 9) * math.sin(a)
-            x2 = cx + radius * math.cos(a)
-            y2 = cy - radius * math.sin(a)
-            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-
-        # value arc
-        if self._val > 0.004:
-            ar = radius - 18
-            arc_col = t["danger"] if self._val > 0.85 else t["accent"]
-            p.setPen(QPen(QColor(arc_col), 5.0, Qt.PenStyle.SolidLine,
-                          Qt.PenCapStyle.RoundCap))
-            p.drawArc(QRectF(cx - ar, cy - ar, 2 * ar, 2 * ar),
-                      225 * 16, int(-self._val * 270 * 16))
-
-        # readouts
-        big = "--" if self.rpm is None else str(self.rpm)
-        f = QFont("Noto Sans", int(radius * 0.30), QFont.Weight.Bold)
-        p.setFont(f)
-        p.setPen(QColor(t["text"]))
-        p.drawText(QRectF(cx - radius, cy - radius * 0.42,
-                          2 * radius, radius * 0.45),
-                   Qt.AlignmentFlag.AlignHCenter, big)
-
-        p.setFont(QFont("Noto Sans", int(radius * 0.11)))
-        p.setPen(QColor(t["muted"]))
-        p.drawText(QRectF(cx - radius, cy - radius * 0.02,
-                          2 * radius, radius * 0.22),
-                   Qt.AlignmentFlag.AlignHCenter, "RPM")
-
-        temp = self.temp
-        tcol = temp_color(temp, t)
-        p.setFont(QFont("Noto Sans", int(radius * 0.13), QFont.Weight.Bold))
-        p.setPen(QColor(tcol))
-        tstr = "--.-\N{DEGREE SIGN}C" if temp is None else f"{temp:.1f}\N{DEGREE SIGN}C"
-        p.drawText(QRectF(cx - radius, cy + radius * 0.18,
-                          2 * radius, radius * 0.24),
-                   Qt.AlignmentFlag.AlignHCenter, tstr)
-
-        mode = "AUTO" if self.setting in (None, 0) else f"SET {self.setting}%"
-        p.setFont(QFont("Noto Sans", int(radius * 0.085)))
-        p.setPen(QColor(t["muted"]))
-        p.drawText(QRectF(cx - radius, cy + radius * 0.44,
-                          2 * radius, radius * 0.2),
-                   Qt.AlignmentFlag.AlignHCenter, mode)
-
-        # title under the dial
-        p.setFont(QFont("Noto Sans", 12, QFont.Weight.Bold))
-        p.setPen(QColor(t["muted"]))
-        p.drawText(QRectF(0, self.height() - 24, self.width(), 20),
-                   Qt.AlignmentFlag.AlignHCenter, self.title)
-        p.end()
+        y, n = 16, len(self.items)
+        p.setPen(QPen(QColor(T["line"]), 4, cap=Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(self._x(0), y), QPointF(self._x(n - 1), y))
+        for i, (key, text) in enumerate(self.items):
+            on = key == self.value
+            p.setPen(QPen(QColor(T["text"]), 2) if on and self.hasFocus()
+                     else Qt.PenStyle.NoPen)
+            p.setBrush(QColor(T["cpu"] if on else
+                              T["muted"] if i == self.hover else T["faint"]))
+            p.drawEllipse(QPointF(self._x(i), y), *((10, 10) if on else (6, 6)))
+            p.setPen(QColor(T["text"] if on else T["muted"]))
+            p.setFont(ui_font(12, QFont.Weight.DemiBold if on
+                              else QFont.Weight.Normal))
+            w = self.width() / n
+            p.drawText(QRectF(i * w, 36, w, 44),
+                       int(Qt.AlignmentFlag.AlignHCenter
+                           | Qt.TextFlag.TextWordWrap), text)
 
 
-class Sparkline(QWidget):
-    """60s history graph for one or two series, auto-scaled to the data."""
+class FanSlider(QWidget):
+    """Labelled fan-speed slider; reacts to drag, click, wheel and keyboard."""
+    edited = pyqtSignal()
 
-    def __init__(self, colors, theme=None, parent=None):
-        super().__init__(parent)
-        self.colors = colors
-        theme = theme or THEMES[DEFAULT_THEME]
-        self.card = theme["card"]
-        self.edge = theme["edge"]
-        self.muted = theme["muted"]
-        self.series = [deque(maxlen=60) for _ in colors]
-        self.setFixedHeight(180)
+    def __init__(self, text, name):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(14)
+        head = label(text)
+        head.setFixedWidth(34)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setObjectName(name)
+        self.slider.setRange(0, 100)
+        self.slider.setPageStep(5)
+        self.slider.setAccessibleName(f"{text} fan speed")
+        self.read = label()
+        self.read.setFixedWidth(70)
+        self.read.setAlignment(Qt.AlignmentFlag.AlignRight
+                               | Qt.AlignmentFlag.AlignVCenter)
+        self.slider.valueChanged.connect(self._changed)
+        lay.addWidget(head)
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.read)
+        self._show(0)
+
+    def _show(self, v):
+        self.read.setText(f"{v}%" if v else "Firmware")
+
+    def _changed(self, v):
+        self._show(v)
+        self.edited.emit()
+
+    def sync(self, v):
+        self.slider.blockSignals(True)
+        self.slider.setValue(v)
+        self.slider.blockSignals(False)
+        self._show(v)
+
+
+# --- Pictures ----------------------------------------------------------------------
+
+class Reading(QWidget):
+    """One processor: large temperature on the left, fan dial on the right."""
+
+    def __init__(self, title, color_key):
+        super().__init__()
+        self.title, self.color_key = title, color_key
+        self.temp = self.rpm = self.duty = self.limit = None
+        self.mode = None
+        self.setMinimumSize(300, 168)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Fixed)
 
-    def set_theme(self, theme):
-        self.colors = [theme["accent"], theme["accent2"]]
-        self.card = theme["card"]
-        self.edge = theme["edge"]
-        self.muted = theme["muted"]
+    def set_state(self, temp=None, rpm=None, duty=None, limit=None, mode=None):
+        self.temp, self.rpm, self.duty = temp, rpm, duty
+        self.limit, self.mode = limit, mode
+        self.setAccessibleName(
+            f"{self.title}: {temp} degrees, fan {rpm} rpm")
         self.update()
 
-    def push(self, *values):
-        for series, val in zip(self.series, values):
-            series.append(val)
-        self.update()
-
-    def _scale(self):
-        vals = [v for series in self.series for v in series if v is not None]
-        if not vals:
-            return 20.0, 90.0
-        lo, hi = min(vals) - 4.0, max(vals) + 4.0
-        if hi - lo < 12.0:
-            pad = (12.0 - (hi - lo)) / 2.0
-            lo, hi = lo - pad, hi + pad
-        return max(0.0, lo), min(110.0, hi)
-
-    def paintEvent(self, _event):
+    def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor(self.card))
-        lo, hi = self._scale()
+        h, own = self.height(), T[self.color_key]
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        mid = Qt.AlignmentFlag.AlignCenter
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["card"]))
+        p.drawRoundedRect(QRectF(self.rect()), 14, 14)
 
-        def ymap(v):
-            frac = (max(lo, min(hi, v)) - lo) / (hi - lo)
-            return h - 6 - frac * (h - 14)
+        p.setBrush(QColor(own))
+        p.drawEllipse(QPointF(27, 30), 5, 5)
+        p.setPen(QColor(T["text"]))
+        p.setFont(ui_font(15, QFont.Weight.DemiBold))
+        p.drawText(QRectF(40, 18, 160, 24), left, self.title)
 
-        # gridlines at quartiles + tiny scale bounds on the left
-        p.setPen(QPen(QColor(self.edge), 1))
-        for frac in (0.25, 0.5, 0.75):
-            y = int(6 + frac * (h - 14))
-            p.drawLine(0, y, w, y)
-        p.setFont(QFont("Noto Sans", 8))
-        p.setPen(QColor(self.muted))
-        p.drawText(QRectF(6, 4, 70, 12), Qt.AlignmentFlag.AlignLeft,
-                   f"{hi:.0f}\N{DEGREE SIGN}C")
-        p.drawText(QRectF(6, h - 16, 70, 12), Qt.AlignmentFlag.AlignLeft,
-                   f"{lo:.0f}\N{DEGREE SIGN}C")
-
-        # series: soft gradient fill under a 2px line
-        step = w / 59.0
-        for series, color in zip(self.series, self.colors):
-            segments, cur = [], []
-            for i, val in enumerate(series):
-                if val is None:
-                    if cur:
-                        segments.append(cur)
-                        cur = []
-                    continue
-                cur.append(QPointF(i * step, ymap(val)))
-            if cur:
-                segments.append(cur)
-            for seg in segments:
-                if len(seg) < 2:
-                    continue
-                grad = QLinearGradient(0, 0, 0, h)
-                c = QColor(color)
-                c.setAlpha(42)
-                grad.setColorAt(0, c)
-                c.setAlpha(0)
-                grad.setColorAt(1, c)
-                poly = QPolygonF(seg + [QPointF(seg[-1].x(), h - 3),
-                                        QPointF(seg[0].x(), h - 3)])
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(grad))
-                p.drawPolygon(poly)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor(color), 2))
-                path = QPainterPath(seg[0])
-                for pt in seg[1:]:
-                    path.lineTo(pt)
-                p.drawPath(path)
-        # per-series readouts: current value, min/max of the window
-        p.setFont(QFont("Noto Sans", 9, QFont.Weight.Bold))
-        off = 4
-        for series, color in zip(self.series, self.colors):
-            vals = [v for v in series if v is not None]
-            if not vals:
-                continue
-            p.setPen(QColor(color))
-            p.drawText(QRectF(self.width() - 150, off, 142, 14),
-                       Qt.AlignmentFlag.AlignRight,
-                       f"{vals[-1]:.0f}\N{DEGREE SIGN}C   "
-                       f"min {min(vals):.0f}  max {max(vals):.0f}")
-            off += 16
-        p.end()
-
-
-class ModeTile(QPushButton):
-    """Checkable icon tile for a fan mode."""
-
-    def __init__(self, key, label, kind, theme, parent=None):
-        super().__init__(label, parent)
-        self.key = key
-        self.kind = kind
-        self.setObjectName("danger" if kind == "max" else "tile")
-        self.setCheckable(True)
-        self.setFixedHeight(52)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.set_theme(theme)
-
-    def set_theme(self, theme):
-        color = theme["danger"] if self.kind == "max" else theme["accent"]
-        self.setIcon(icon_pixmap(self.kind, color))
-        self.setIconSize(QSize(26, 26))
-
-
-class SliderRow(QWidget):
-    """One labeled fan slider (manual mode)."""
-    changed = pyqtSignal(int)
-
-    def __init__(self, title, theme, parent=None):
-        super().__init__(parent)
-        self.theme = theme
-        self.setFixedHeight(36)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        self.head = QLabel(title)
-        self.head.setFixedWidth(70)
-        self.head.setStyleSheet(f"color: {theme['accent']}; font-weight: 700;")
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(0, 100)
-        self.slider.valueChanged.connect(self._lab)
-        self.slider.sliderReleased.connect(
-            lambda: self.changed.emit(self.slider.value()))
-        self.val = QLabel("AUTO")
-        self.val.setFixedWidth(46)
-        self.val.setAlignment(Qt.AlignmentFlag.AlignRight)
-        row.addWidget(self.head)
-        row.addWidget(self.slider, 1)
-        row.addWidget(self.val)
-
-    def _lab(self, v):
-        self.val.setText("AUTO" if v == 0 else f"{v}%")
-
-    def set_theme(self, theme):
-        self.theme = theme
-        self.head.setStyleSheet(f"color: {theme['accent']}; font-weight: 700;")
-
-    def set_state(self, setting, enabled):
-        self.slider.setEnabled(enabled)
-        if enabled and not self.slider.isSliderDown():
-            self.slider.blockSignals(True)
-            self.slider.setValue(setting or 0)
-            self.slider.blockSignals(False)
-            self._lab(setting or 0)
-        if not enabled:
-            self._lab(setting or 0)
-
-
-class CurveEditor(QFrame):
-    applyRequested = pyqtSignal(str, list)
-
-    def __init__(self, which, title):
-        super().__init__()
-        self.which = which
-        self.setObjectName("card")
-        lay = QVBoxLayout(self)
-        head = QLabel(title)
-        head.setObjectName("title")
-        lay.addWidget(head)
-        self.table = QTableWidget(6, 2)
-        self.table.setHorizontalHeaderLabels(["Temp °C", "Fan %"])
-        self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Stretch)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumHeight(230)
-        lay.addWidget(self.table)
-        btn = QPushButton("Apply curve")
-        btn.clicked.connect(self._apply)
-        lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignRight)
-
-    def set_points(self, points):
-        self.table.setRowCount(max(6, len(points)))
-        for row in range(self.table.rowCount()):
-            for col in range(2):
-                item = QTableWidgetItem("")
-                if row < len(points):
-                    item.setText(str(points[row][col]))
-                self.table.setItem(row, col, item)
-
-    def _apply(self):
-        pts = []
-        for row in range(self.table.rowCount()):
-            t = self.table.item(row, 0)
-            p = self.table.item(row, 1)
-            if t and p and t.text().strip() and p.text().strip():
-                try:
-                    pts.append([int(float(t.text())), int(float(p.text()))])
-                except ValueError:
-                    pass
-        if len(pts) >= 2:
-            self.applyRequested.emit(self.which, pts)
+        p.setPen(QColor(temp_color(self.temp, self.limit, T["text"])))
+        p.setFont(ui_font(72, QFont.Weight.Light))
+        p.drawText(QRectF(18, 46, 190, 80), left,
+                   DASH if self.temp is None else f"{self.temp:.0f}{DEG}")
+        p.setPen(QColor(T["muted"]))
+        p.setFont(ui_font(13))
+        if self.temp is None:
+            note = "No reading"
+        elif self.limit and self.temp >= self.limit:
+            note = f"At the {self.limit}{DEG} safety limit"
+        elif self.limit:
+            note = f"{self.limit - self.temp:.0f}{DEG} below safety limit"
         else:
-            QMessageBox.warning(self, "FrostByte",
-                                "A curve needs at least two points.")
+            note = ""
+        p.drawText(QRectF(22, 128, 200, 22), left, note)
+
+        # fan dial
+        r = min(62, (self.width() - 200) / 2)
+        c = QPointF(self.width() - r - 26, h / 2 + 5)
+        box = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)
+        pen = QPen(QColor(T["line"]), 8, cap=Qt.PenCapStyle.RoundCap)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(pen)
+        p.drawArc(box, 225 * 16, -270 * 16)
+        if self.rpm:
+            pen.setColor(QColor(own))
+            p.setPen(pen)
+            p.drawArc(box, 225 * 16,
+                      int(-270 * 16 * min(1, self.rpm / GAUGE_MAX_RPM)))
+        p.setPen(QColor(T["text"] if self.rpm is not None else T["faint"]))
+        p.setFont(ui_font(24, QFont.Weight.Medium))
+        p.drawText(QRectF(c.x() - r, c.y() - 22, 2 * r, 28), mid,
+                   DASH if self.rpm is None else f"{self.rpm:,}")
+        p.setPen(QColor(T["muted"]))
+        p.setFont(ui_font(12))
+        p.drawText(QRectF(c.x() - r, c.y() + 5, 2 * r, 18), mid, "rpm")
+        if self.rpm is not None:
+            p.drawText(QRectF(c.x() - r, c.y() + r - 18, 2 * r, 20), mid,
+                       f"{self.duty}%" if self.duty else "Firmware")
 
 
-class ThresholdControl(QWidget):
-    """Safety-threshold stepper: a name label, − and + buttons flanking a
-    numeric-only spin field, with the °C unit kept outside the input."""
+class History(QWidget):
+    """Both temperatures over the last five minutes, with the safety limits."""
+    LO, HI = 30, 105
 
-    valueChanged = pyqtSignal(int)
+    def __init__(self):
+        super().__init__()
+        self.data = deque()          # (time, cpu, gpu)
+        self.limits = (None, None)
+        self.mouse_x = None
+        self.setMinimumHeight(170)
+        self.setMouseTracking(True)
+        self.setAccessibleName("Temperature history, last five minutes")
 
-    def __init__(self, name, minimum, maximum, default, parent=None):
-        super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+    def push(self, cpu, gpu, when=None):
+        now = when or time.monotonic()
+        self.data.append((now, cpu, gpu))
+        while self.data and now - self.data[0][0] > HISTORY_SECONDS + 5:
+            self.data.popleft()
+        self.update()
 
-        namelab = QLabel(name)
-        namelab.setObjectName("muted")
+    def mouseMoveEvent(self, e):
+        self.mouse_x = e.position().x()
+        self.update()
 
-        minus = QPushButton("−")
-        minus.setObjectName("stepper")
-        minus.setFixedSize(34, 34)
-        plus = QPushButton("+")
-        plus.setObjectName("stepper")
-        plus.setFixedSize(34, 34)
+    def leaveEvent(self, _e):
+        self.mouse_x = None
+        self.update()
 
-        self.spin = QSpinBox()
-        self.spin.setRange(minimum, maximum)
-        self.spin.setValue(default)
-        self.spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-        self.spin.setKeyboardTracking(False)
-        self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.spin.setFixedSize(56, 34)
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        L, R, top, bot = 36, self.width() - 62, 8, self.height() - 24
+        now = self.data[-1][0] if self.data else 0
 
-        unit = QLabel("°C")
-        unit.setObjectName("muted")
+        def X(t):
+            return R - (now - t) / HISTORY_SECONDS * (R - L)
 
-        minus.clicked.connect(lambda: self.spin.stepBy(-1))
-        plus.clicked.connect(lambda: self.spin.stepBy(1))
-        self.spin.valueChanged.connect(self.valueChanged.emit)
+        def Y(v):
+            v = max(self.LO, min(self.HI, v))
+            return bot - (v - self.LO) / (self.HI - self.LO) * (bot - top)
 
-        lay.addWidget(namelab)
-        lay.addWidget(minus)
-        lay.addWidget(self.spin)
-        lay.addWidget(plus)
-        lay.addWidget(unit)
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        p.setFont(ui_font(12))
+        for v in (40, 60, 80, 100):
+            p.setPen(QPen(QColor(T["line"]), 1))
+            p.drawLine(QPointF(L, Y(v)), QPointF(R, Y(v)))
+            p.setPen(QColor(T["muted"]))
+            p.drawText(QRectF(0, Y(v) - 9, L - 8, 18), right, f"{v}{DEG}")
+        p.drawText(QRectF(L, bot + 5, 100, 18), left, "5 min ago")
+        p.drawText(QRectF(R - 100, bot + 5, 100, 18), right, "Now")
+        marks = [Y(v) for v in self.limits if v]
+        if marks:
+            p.drawText(QRectF(R + 12, sum(marks) / len(marks) - 10, 50, 20),
+                       left, "Limits")
 
-    def value(self):
-        return self.spin.value()
+        p.save()
+        p.setClipRect(QRectF(L, 0, R - L + 6, self.height()))
+        ends = []
+        for idx, key in ((2, "gpu"), (1, "cpu")):
+            color, limit = T[key], self.limits[idx - 1]
+            if limit:
+                p.setPen(QPen(alpha(color, 120), 1, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(L, Y(limit)), QPointF(R, Y(limit)))
+            runs, prev = [], None
+            for row in self.data:
+                if row[idx] is None:
+                    prev = None
+                    continue
+                if prev is None or row[0] - prev > 6:    # gap: window hidden
+                    runs.append([])
+                runs[-1].append(QPointF(X(row[0]), Y(row[idx])))
+                prev = row[0]
+            for pts in runs:
+                path = QPainterPath(pts[0])
+                for q in pts[1:]:
+                    path.lineTo(q)
+                area = QPainterPath(path)
+                area.lineTo(pts[-1].x(), bot)
+                area.lineTo(pts[0].x(), bot)
+                grad = QLinearGradient(0, top, 0, bot)
+                grad.setColorAt(0, alpha(color, 46))
+                grad.setColorAt(1, alpha(color, 0))
+                p.fillPath(area, grad)
+                p.setPen(QPen(QColor(color), 2.2,
+                              join=Qt.PenJoinStyle.RoundJoin))
+                p.drawPath(path)
+            if self.data and self.data[-1][idx] is not None:
+                y = Y(self.data[-1][idx])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(color))
+                p.drawEllipse(QPointF(R, y), 4, 4)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                ends.append([y, key])
+        p.restore()
 
-    def setValue(self, value):
-        self.spin.setValue(value)
+        ends.sort()
+        if len(ends) == 2 and ends[1][0] - ends[0][0] < 16:
+            m = (ends[0][0] + ends[1][0]) / 2
+            ends[0][0], ends[1][0] = m - 8, m + 8
+        p.setFont(ui_font(13, QFont.Weight.DemiBold))
+        for y, key in ends:
+            p.setPen(QColor(T[key]))
+            p.drawText(QRectF(R + 12, y - 10, 50, 20), left, key.upper())
 
+        if self.mouse_x is not None and self.data and L <= self.mouse_x <= R:
+            t, cpu, gpu = min(self.data, key=lambda d: abs(X(d[0]) - self.mouse_x))
+            x = X(t)
+            if abs(x - self.mouse_x) < 12:
+                p.setPen(QPen(QColor(T["faint"]), 1))
+                p.drawLine(QPointF(x, top), QPointF(x, bot))
+                ago = int(now - t)
+                show = " / ".join(DASH if v is None else f"{v:.0f}{DEG}"
+                                  for v in (cpu, gpu))
+                text = f"{show}   " + (f"{ago // 60}:{ago % 60:02d} ago"
+                                       if ago else "now")
+                w = p.fontMetrics().horizontalAdvance(text) + 20
+                bx = min(max(L, x - w / 2), R - w)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(T["raised"]))
+                p.drawRoundedRect(QRectF(bx, bot - 34, w, 26), 7, 7)
+                p.setPen(QColor(T["text"]))
+                p.drawText(QRectF(bx, bot - 34, w, 26),
+                           Qt.AlignmentFlag.AlignCenter, text)
+
+
+class CurveCanvas(QWidget):
+    """Direct-manipulation fan curve editor."""
+    edited = pyqtSignal()
+    TMIN, TMAX, MAX_POINTS = 30, 105, 10
+
+    def __init__(self):
+        super().__init__()
+        self.curves = {k: [list(p) for p in v] for k, v in DEFAULT_CURVES.items()}
+        self.which, self.sel, self.drag = "cpu", 0, False
+        self.temps = {"cpu": None, "gpu": None}
+        self.limits = {"cpu": None, "gpu": None}
+        self.setMinimumHeight(330)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.setAccessibleName("Fan curve editor")
+
+    @property
+    def pts(self):
+        return self.curves[self.which]
+
+    def _area(self):
+        return QRectF(50, 16, self.width() - 74, self.height() - 62)
+
+    def _pos(self, t, pct):
+        a = self._area()
+        return QPointF(
+            a.left() + (t - self.TMIN) / (self.TMAX - self.TMIN) * a.width(),
+            a.bottom() - pct / 100 * a.height())
+
+    def _value(self, pos):
+        a = self._area()
+        return (self.TMIN + (pos.x() - a.left()) / a.width()
+                * (self.TMAX - self.TMIN),
+                (a.bottom() - pos.y()) / a.height() * 100)
+
+    def _hit(self, pos):
+        best = min(range(len(self.pts)), key=lambda i: (
+            self._pos(*self.pts[i]) - pos).manhattanLength())
+        d = (self._pos(*self.pts[best]) - pos).manhattanLength()
+        return best if d < 24 else None
+
+    def select_curve(self, which):
+        self.which, self.sel = which, 0
+        self.update()
+
+    def move_point(self, i, t, pct):
+        """Move a point, keeping temps ascending and speed never falling."""
+        pts = self.pts
+        lo_t = pts[i - 1][0] + 1 if i else self.TMIN
+        hi_t = pts[i + 1][0] - 1 if i < len(pts) - 1 else self.TMAX
+        lo_p = pts[i - 1][1] if i else 0
+        hi_p = pts[i + 1][1] if i < len(pts) - 1 else 100
+        new = [int(max(lo_t, min(hi_t, round(t)))),
+               int(max(lo_p, min(hi_p, round(pct))))]
+        if new != pts[i]:
+            pts[i] = new
+            self.edited.emit()
+            self.update()
+
+    def add_point(self, t):
+        t = int(round(t))
+        if len(self.pts) >= self.MAX_POINTS or not self.TMIN <= t <= self.TMAX \
+                or any(q[0] == t for q in self.pts):
+            return
+        self.pts.append([t, curve_at(self.pts, t)])
+        self.pts.sort()
+        self.sel = next(i for i, q in enumerate(self.pts) if q[0] == t)
+        self.edited.emit()
+        self.update()
+
+    def add_in_widest_gap(self):
+        gaps = [(b[0] - a[0], a[0]) for a, b in zip(self.pts, self.pts[1:])]
+        width, start = max(gaps)
+        self.add_point(start + width / 2)
+
+    def remove_point(self, i):
+        if len(self.pts) > 2 and i is not None:
+            del self.pts[i]
+            self.sel = min(self.sel, len(self.pts) - 1)
+            self.edited.emit()
+            self.update()
+
+    def mousePressEvent(self, e):
+        hit = self._hit(e.position())
+        if hit is None:
+            return
+        self.sel = hit
+        if e.button() == Qt.MouseButton.RightButton:
+            self.remove_point(hit)
+        else:
+            self.drag = True
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self.drag:
+            self.move_point(self.sel, *self._value(e.position()))
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor
+                           if self._hit(e.position()) is None
+                           else Qt.CursorShape.SizeAllCursor)
+
+    def mouseReleaseEvent(self, _e):
+        self.drag = False
+
+    def mouseDoubleClickEvent(self, e):
+        if self._hit(e.position()) is None:
+            self.add_point(self._value(e.position())[0])
+
+    def keyPressEvent(self, e):
+        t, pct = self.pts[self.sel]
+        k, K = e.key(), Qt.Key
+        big = 5 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+        if k == K.Key_Left:
+            self.move_point(self.sel, t - big, pct)
+        elif k == K.Key_Right:
+            self.move_point(self.sel, t + big, pct)
+        elif k == K.Key_Up:
+            self.move_point(self.sel, t, pct + big)
+        elif k == K.Key_Down:
+            self.move_point(self.sel, t, pct - big)
+        elif k in (K.Key_PageUp, K.Key_PageDown):
+            self.sel = (self.sel + (1 if k == K.Key_PageDown else -1)) \
+                % len(self.pts)
+            self.update()
+        elif k in (K.Key_Delete, K.Key_Backspace):
+            self.remove_point(self.sel)
+        else:
+            super().keyPressEvent(e)
+
+    def _line(self, pts):
+        a = self._area()
+        path = QPainterPath(QPointF(a.left(), self._pos(0, pts[0][1]).y()))
+        for q in pts:
+            path.lineTo(self._pos(*q))
+        path.lineTo(a.right(), self._pos(0, pts[-1][1]).y())
+        return path
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        a, color = self._area(), QColor(T[self.which])
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        mid = Qt.AlignmentFlag.AlignCenter
+        limit = self.limits[self.which]
+
+        if limit:      # everything right of this is the daemon's to decide
+            x = self._pos(limit, 0).x()
+            p.fillRect(QRectF(x, a.top(), a.right() - x, a.height()),
+                       alpha(HOT, 26))
+        p.setFont(ui_font(12))
+        for v in range(0, 101, 25):
+            y = self._pos(0, v).y()
+            p.setPen(QPen(QColor(T["line"]), 1))
+            p.drawLine(QPointF(a.left(), y), QPointF(a.right(), y))
+            p.setPen(QColor(T["muted"]))
+            p.drawText(QRectF(0, y - 9, 42, 18), right, f"{v}%")
+        for t in range(40, 101, 10):
+            x = self._pos(t, 0).x()
+            p.drawText(QRectF(x - 20, a.bottom() + 8, 40, 18), mid, f"{t}{DEG}")
+        p.drawText(QRectF(a.left(), a.bottom() + 26, a.width(), 18), mid,
+                   "Temperature")
+
+        other = "gpu" if self.which == "cpu" else "cpu"
+        p.setPen(QPen(alpha(T[other], 80), 2))
+        p.drawPath(self._line(self.curves[other]))
+
+        path = self._line(self.pts)
+        area = QPainterPath(path)
+        area.lineTo(a.bottomRight())
+        area.lineTo(a.bottomLeft())
+        grad = QLinearGradient(0, a.top(), 0, a.bottom())
+        grad.setColorAt(0, alpha(color, 70))
+        grad.setColorAt(1, alpha(color, 6))
+        p.fillPath(area, grad)
+        p.setPen(QPen(color, 3, join=Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(path)
+
+        now = self.temps[self.which]
+        if now is not None:
+            pct = curve_at(self.pts, now)
+            at = self._pos(max(self.TMIN, min(self.TMAX, now)), pct)
+            p.setPen(QPen(QColor(T["text"]), 1.5, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(at.x(), a.bottom()), at)
+            text = f"Now {now:.0f}{DEG}, {pct}%" if pct else \
+                f"Now {now:.0f}{DEG}, firmware"
+            p.setFont(ui_font(13, QFont.Weight.DemiBold))
+            w = p.fontMetrics().horizontalAdvance(text) + 20
+            bx = min(at.x() + 12, a.right() - w)
+            by = min(at.y() + 16, a.bottom() - 32)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(T["text"]))
+            p.drawRoundedRect(QRectF(bx, by, w, 26), 7, 7)
+            p.setPen(QColor(T["ink"]))
+            p.drawText(QRectF(bx, by, w, 26), mid, text)
+
+        for i, q in enumerate(self.pts):
+            c = self._pos(*q)
+            on = i == self.sel
+            if on and self.hasFocus():
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(alpha(color, 70))
+                p.drawEllipse(c, 15, 15)
+            p.setPen(QPen(color, 3))
+            p.setBrush(color if on else QColor(T["card"]))
+            p.drawEllipse(c, 7, 7)
+        if self.hasFocus() or self.drag:
+            q = self.pts[self.sel]
+            c = self._pos(*q)
+            p.setPen(QColor(T["text"]))
+            p.setFont(ui_font(13, QFont.Weight.DemiBold))
+            above = c.y() - 32 > a.top()
+            p.drawText(QRectF(c.x() - 92, c.y() - 34 if above else c.y() - 10,
+                              80 if not above else 100, 20), right,
+                       f"{q[0]}{DEG}, {q[1]}%")
+
+
+# --- Pages ---------------------------------------------------------------------------
+
+class Page(QWidget):
+    def __init__(self, title, link):
+        super().__init__()
+        self.setObjectName("page")
+        self.link = link
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(26, 22, 26, 24)
+        self.lay.setSpacing(16)
+        self.head = QHBoxLayout()
+        self.head.addWidget(label(title, "h1"))
+        self.head.addStretch(1)
+        self.lay.addLayout(self.head)
+
+
+class Overview(Page):
+    HINTS = {
+        "auto": "The laptop's firmware controls both fans.",
+        "curve": "FrostByte sets each fan from its temperature, using the "
+                 "curves on the Fan curves page.",
+        "max": "Both fans at full speed until you choose another mode.",
+    }
+
+    def __init__(self, link):
+        super().__init__("Overview", link)
+        self.power = label("", "muted")
+        self.head.addWidget(self.power)
+
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        self.cpu = Reading("Processor", "cpu")
+        self.gpu = Reading("Graphics", "gpu")
+        row.addWidget(self.cpu)
+        row.addWidget(self.gpu)
+        self.lay.addLayout(row)
+
+        box, lay = card((20, 16, 14, 12), 8)
+        lay.addWidget(label("Temperature", "h2"))
+        self.history = History()
+        lay.addWidget(self.history, 1)
+        self.lay.addWidget(box, 1)
+
+        low = QHBoxLayout()
+        low.setSpacing(16)
+        box, lay = card()
+        lay.addWidget(label("Fans", "h2"))
+        self.mode = Segmented((("auto", "Auto"), ("curve", "Curve"),
+                               ("manual", "Manual"), ("max", "Max")))
+        self.mode.picked.connect(self._pick_mode)
+        lay.addWidget(self.mode)
+        self.detail = QStackedWidget()
+        self.detail.setFixedHeight(64)
+        self.hint = label("", "muted", wrap=True)
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.detail.addWidget(self.hint)
+        sliders = QWidget()
+        sl = QVBoxLayout(sliders)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(4)
+        self.cpu_fan = FanSlider("CPU", "cpu")
+        self.gpu_fan = FanSlider("GPU", "gpu")
+        for s in (self.cpu_fan, self.gpu_fan):
+            s.edited.connect(self._slid)
+            sl.addWidget(s)
+        self.detail.addWidget(sliders)
+        lay.addWidget(self.detail)
+        low.addWidget(box, 4)
+
+        box, lay = card()
+        lay.addWidget(label("Thermal profile", "h2"))
+        self.profile = ProfileTrack()
+        self.profile.picked.connect(
+            lambda k: self.link.send(cmd="set_profile", profile=k))
+        lay.addStretch(1)
+        lay.addWidget(self.profile)
+        lay.addStretch(1)
+        low.addWidget(box, 5)
+        self.lay.addLayout(low)
+
+        self._hold = 0.0
+        self._send_fans = QTimer(self, singleShot=True, interval=250)
+        self._send_fans.timeout.connect(self._push_fans)
+        self._show_mode("auto")
+
+    def _show_mode(self, mode):
+        self.mode.set_value(mode)
+        self.detail.setCurrentIndex(1 if mode == "manual" else 0)
+        self.hint.setText(self.HINTS.get(mode, ""))
+
+    def _pick_mode(self, mode):
+        self._send_fans.stop()
+        self._show_mode(mode)
+        self._hold = time.monotonic() + .8
+        self.link.send(cmd="set_mode", mode=mode)
+
+    def _slid(self):
+        self._hold = time.monotonic() + 1.5
+        self._send_fans.start()
+
+    def _push_fans(self):
+        # Always send both sliders, so moving one can't undo the other.
+        self.link.send(cmd="set_fans", cpu=self.cpu_fan.slider.value(),
+                       gpu=self.gpu_fan.slider.value())
+
+    def sync(self, s):
+        c, (cd, gd) = s["config"], s["fan_setting"]
+        self.cpu.set_state(s["cpu_temp"], s["cpu_rpm"], cd, c["cpu_crit"])
+        self.gpu.set_state(s["gpu_temp"], s["gpu_rpm"], gd, c["gpu_crit"])
+        self.history.limits = (c["cpu_crit"], c["gpu_crit"])
+        self.history.push(s["cpu_temp"], s["gpu_temp"])
+        self.profile.sync(s["profile_choices"], s["profile"])
+        ac = s["ac_online"]
+        self.power.setText("Plugged in" if ac else
+                           "On battery" if ac is False else "")
+        # While the safety override holds the fans, don't offer sliders that
+        # would cancel it.
+        for f in (self.cpu_fan, self.gpu_fan):
+            f.slider.setEnabled(not s["safety_override"])
+        if time.monotonic() > self._hold:
+            self._show_mode(s["mode"])
+            self.cpu_fan.sync(c["manual_cpu"])
+            self.gpu_fan.sync(c["manual_gpu"])
+
+    def lost(self):
+        self.cpu.set_state()
+        self.gpu.set_state()
+
+
+class Curves(Page):
+    def __init__(self, link):
+        super().__init__("Fan curves", link)
+        self.saved, self.mode = None, None
+        self.which = Segmented((("cpu", "CPU fan"), ("gpu", "GPU fan")),
+                               alt=("gpu",))
+        self.which.set_value("cpu")
+        self.head.addWidget(self.which)
+
+        box, lay = card((14, 18, 14, 14))
+        self.canvas = CurveCanvas()
+        self.canvas.edited.connect(self._refresh)
+        self.which.picked.connect(self.canvas.select_curve)
+        lay.addWidget(self.canvas, 1)
+        self.lay.addWidget(box, 1)
+
+        self.lay.addWidget(label(
+            "Drag a point to move it. Double-click to add one, right-click to "
+            "remove it. With the keyboard, use the arrow keys, Page Up and "
+            f"Page Down to change point, and Delete. At 0% the firmware takes "
+            "over that fan. In the shaded area the safety limit forces "
+            "both fans to full speed.", "muted", wrap=True))
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        add = QPushButton("Add point")
+        add.clicked.connect(self.canvas.add_in_widest_gap)
+        reset = QPushButton("Restore defaults")
+        reset.clicked.connect(self._defaults)
+        self.revert = QPushButton("Discard changes")
+        self.revert.clicked.connect(self._revert)
+        self.use = QPushButton("Use curve mode")
+        self.use.clicked.connect(
+            lambda: self.link.send(cmd="set_mode", mode="curve"))
+        self.save = QPushButton("Save curves")
+        self.save.setObjectName("primary")
+        self.save.clicked.connect(self._save)
+        for w in (add, reset):
+            row.addWidget(w)
+        row.addStretch(1)
+        for w in (self.revert, self.use, self.save):
+            row.addWidget(w)
+        self.lay.addLayout(row)
+        self._refresh()
+
+    def dirty(self):
+        return self.saved is not None and self.canvas.curves != self.saved
+
+    def _refresh(self):
+        d = self.dirty()
+        self.save.setEnabled(d)
+        self.revert.setVisible(d)
+        self.use.setVisible(not d and self.mode not in (None, "curve"))
+
+    def _defaults(self):
+        self.canvas.curves[self.canvas.which] = [
+            list(p) for p in DEFAULT_CURVES[self.canvas.which]]
+        self.canvas.sel = 0
+        self.canvas.update()
+        self._refresh()
+
+    def _load(self, curves):
+        self.saved = {k: [list(p) for p in v] for k, v in curves.items()}
+        self.canvas.curves = {k: [list(p) for p in v]
+                              for k, v in curves.items()}
+        self.canvas.sel = min(self.canvas.sel, len(self.canvas.pts) - 1)
+        self.canvas.update()
+
+    def _revert(self):
+        self._load(self.saved)
+        self._refresh()
+
+    def _save(self):
+        new = self.canvas.curves
+        for which in ("cpu", "gpu"):
+            if new[which] != self.saved[which]:
+                self.link.send(cmd="set_curve", which=which,
+                               points=[list(p) for p in new[which]])
+        self.saved = {k: [list(p) for p in v] for k, v in new.items()}
+        self._refresh()
+
+    def sync(self, s):
+        c = s["config"]
+        remote = {"cpu": [list(p) for p in c["cpu_curve"]],
+                  "gpu": [list(p) for p in c["gpu_curve"]]}
+        self.mode = s["mode"]
+        # Follow changes made elsewhere (frostctl), never over unsaved edits.
+        if not self.canvas.drag and not self.dirty() and remote != self.saved:
+            self._load(remote)
+        self.canvas.temps = {"cpu": s["cpu_temp"], "gpu": s["gpu_temp"]}
+        self.canvas.limits = {"cpu": c["cpu_crit"], "gpu": c["gpu_crit"]}
+        self.canvas.update()
+        self._refresh()
+
+    def lost(self):
+        self.canvas.temps = {"cpu": None, "gpu": None}
+        self.canvas.update()
+
+
+class Bar(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.frac = 0.0
+        self.setFixedHeight(10)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["line"]))
+        p.drawRoundedRect(QRectF(self.rect()), 5, 5)
+        if self.frac > 0:
+            p.setBrush(QColor(T["gpu"]))
+            p.drawRoundedRect(QRectF(0, 0, max(10, self.width() * self.frac),
+                                     10), 5, 5)
+
+
+class Graphics(Page):
+    STATS = (("temperature.gpu", "Temperature", f"{DEG}C"),
+             ("utilization.gpu", "Load", "%"),
+             ("power.draw", "Power", " W"),
+             ("clocks.sm", "Core clock", " MHz"))
+
+    def __init__(self, link):
+        super().__init__("Graphics card", link)
+        self.name = label("", "muted")
+        self.head.addWidget(self.name)
+
+        box, lay = card(spacing=18)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        self.vals = {}
+        for i, (key, text, _u) in enumerate(self.STATS):
+            v = label(DASH, "stat")
+            grid.addWidget(v, 0, i)
+            grid.addWidget(label(text, "muted"), 1, i)
+            grid.setColumnStretch(i, 1)
+            self.vals[key] = v
+        lay.addLayout(grid)
+        lay.addWidget(rule())
+        row = QHBoxLayout()
+        row.addWidget(label("Video memory", "h2"))
+        row.addStretch(1)
+        self.vram = label(DASH, "muted")
+        row.addWidget(self.vram)
+        lay.addLayout(row)
+        self.bar = Bar()
+        lay.addWidget(self.bar)
+        self.lay.addWidget(box)
+
+        box, lay = card()
+        lay.addWidget(label("Compute apps using it now", "h2"))
+        self.procs = label("", wrap=True)
+        self.procs.setTextFormat(Qt.TextFormat.PlainText)
+        lay.addWidget(self.procs)
+        self.lay.addWidget(box)
+
+        box, lay = card()
+        lay.addWidget(label("Run an app on this card", "h2"))
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.cmd = QLineEdit()
+        self.cmd.setPlaceholderText("Command or path, for example: blender")
+        self.cmd.setAccessibleName("Command to run")
+        self.cmd.returnPressed.connect(self._launch)
+        browse = QPushButton("Browse")
+        browse.clicked.connect(self._browse)
+        self.run = QPushButton("Launch")
+        self.run.setObjectName("primary")
+        self.run.clicked.connect(self._launch)
+        row.addWidget(self.cmd, 1)
+        row.addWidget(browse)
+        row.addWidget(self.run)
+        lay.addLayout(row)
+        self.note = label("Other apps keep using the built-in graphics.",
+                          "muted", wrap=True)
+        lay.addWidget(self.note)
+        self.lay.addWidget(box)
+        self.lay.addStretch(1)
+        link.gpu.connect(self.show_gpu)
+
+    def show_gpu(self, st, procs):
+        self.run.setEnabled(st is not None)
+        if st is None:
+            self.name.setText("No NVIDIA card found")
+            for v in self.vals.values():
+                v.setText(DASH)
+            self.vram.setText(DASH)
+            self.bar.frac = 0
+            self.bar.update()
+            self.procs.setText("nvidia-smi isn't installed or didn't answer.")
+            return
+        self.name.setText(st["name"].replace("NVIDIA ", ""))
+        for key, _t, unit in self.STATS:
+            try:
+                self.vals[key].setText(f"{float(st[key]):.0f}{unit}")
+            except ValueError:
+                self.vals[key].setText(DASH)
+        try:
+            used, total = float(st["memory.used"]), float(st["memory.total"])
+            self.vram.setText(f"{used / 1024:.1f} of {total / 1024:.1f} GB")
+            self.bar.frac = used / total
+        except (ValueError, ZeroDivisionError):
+            self.vram.setText(DASH)
+            self.bar.frac = 0
+        self.bar.update()
+        self.procs.setText("\n".join(
+            f"{os.path.basename(p['name'])}   {p['mem']} MB   "
+            f"process {p['pid']}" for p in procs) or "None")
+
+    def _browse(self):
+        path, _f = QFileDialog.getOpenFileName(
+            self, "Choose an app or game", "/usr/bin", "All files (*)")
+        if path:
+            self.cmd.setText(shlex.quote(path))
+
+    def _launch(self):
+        try:
+            argv = shlex.split(self.cmd.text())
+            if not argv:
+                return
+            fb_gpu.launch_on_gpu(argv)
+            self.note.setText(f"Started {os.path.basename(argv[0])}.")
+        except ValueError:
+            self.note.setText("That command has an unclosed quote.")
+        except OSError as exc:
+            self.note.setText(f"Couldn't start it: {exc.strerror or exc}.")
+
+    def sync(self, _s):
+        pass
+
+    def lost(self):
+        pass
+
+
+class Settings(Page):
+    themed = pyqtSignal(str)
+
+    def __init__(self, link):
+        super().__init__("Settings", link)
+        self.lay.setContentsMargins(0, 22, 0, 0)
+        self.head.setContentsMargins(26, 0, 26, 0)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        inner.setObjectName("scrolled")
+        self.body = QVBoxLayout(inner)
+        self.body.setContentsMargins(26, 0, 26, 24)
+        self.body.setSpacing(16)
+        area.setWidget(inner)
+        self.lay.addWidget(area, 1)
+
+        self.limiter = Switch("Stop charging at 80%")
+        self.limiter.clicked.connect(
+            lambda on: link.send(cmd="set_limiter", enabled=on))
+        self.follow = Switch("Switch thermal profile with the charger")
+        self.follow.clicked.connect(
+            lambda on: link.send(cmd="set_follow_power", enabled=on))
+        self.follow_note = label("", "muted", wrap=True)
+        self.light = Switch("Turn off the keyboard light when idle")
+        self.light.clicked.connect(
+            lambda on: link.send(cmd="set_backlight_timeout", enabled=on))
+        self._section("Power", [
+            ("Stop charging at 80%", "Slows battery wear on a laptop that "
+             "stays plugged in.", self.limiter),
+            ("Switch thermal profile with the charger", self.follow_note,
+             self.follow),
+            ("Turn off the keyboard light when idle",
+             "After 30 seconds without typing.", self.light)])
+
+        self.cpu_crit = Stepper("processor safety limit", 85, 105)
+        self.gpu_crit = Stepper("graphics safety limit", 75, 100)
+        for s in (self.cpu_crit, self.gpu_crit):
+            s.changed.connect(lambda: link.send(
+                cmd="set_crit", cpu=self.cpu_crit.value,
+                gpu=self.gpu_crit.value))
+        self._section("Safety limits", [
+            ("Processor", "Both fans go to full speed after about 6 seconds "
+             "at this temperature.", self.cpu_crit),
+            ("Graphics", "The same, for the graphics card.", self.gpu_crit)])
+
+        swatches = QWidget()
+        sl = QHBoxLayout(swatches)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        self.swatches = {}
+        for key, (name, _a, _b) in THEMES.items():
+            b = Swatch(key, name)
+            b.clicked.connect(lambda _c, k=key: self.themed.emit(k))
+            self.swatches[key] = b
+            sl.addWidget(b)
+        self.theme_note = label("", "muted")
+        self._section("Appearance", [("Colors", self.theme_note, swatches)])
+
+        self.about = label("", "muted", wrap=True)
+        self.body.addWidget(self.about)
+        self.body.addStretch(1)
+
+    def _section(self, title, rows):
+        box, lay = card(spacing=14)
+        lay.addWidget(label(title, "h2"))
+        for i, (name, note, control) in enumerate(rows):
+            if i:
+                lay.addWidget(rule())
+            row = QHBoxLayout()
+            row.setSpacing(20)
+            words = QVBoxLayout()
+            words.setSpacing(2)
+            words.addWidget(label(name))
+            words.addWidget(note if isinstance(note, QLabel)
+                            else label(note, "muted", wrap=True))
+            row.addLayout(words, 1)
+            row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+            lay.addLayout(row)
+        self.body.addWidget(box)
+
+    def show_theme(self, key):
+        self.theme_note.setText(THEMES[key][0])
+        for k, b in self.swatches.items():
+            b.setChecked(k == key)
+
+    def sync(self, s):
+        c, names = s["config"], dict(PROFILES)
+        for sw, value in ((self.limiter, s.get("battery_limiter")),
+                          (self.light, s.get("backlight_timeout"))):
+            sw.setEnabled(value is not None)
+            sw.setToolTip("" if value is not None
+                          else "Not supported on this laptop")
+            sw.setChecked(bool(value))
+        self.follow.setChecked(bool(c["follow_power_source"]))
+        ac, bat = (names.get(c[k], c[k])
+                   for k in ("profile_ac", "profile_battery"))
+        self.follow_note.setText(
+            f"Plugged in: {ac}. On battery: {bat}. Choosing a profile on the "
+            "Overview page sets it for the current power source.")
+        self.cpu_crit.sync(c["cpu_crit"])
+        self.gpu_crit.sync(c["gpu_crit"])
+        self.about.setText(f"FrostByte {fb.FROSTBYTE_VERSION}, service "
+                           f"{s['daemon_version']}, driver "
+                           f"{s['driver_version'] or 'not loaded'}")
+
+    def lost(self):
+        pass
+
+
+class Swatch(QAbstractButton):
+    def __init__(self, key, name):
+        super().__init__()
+        self.key = key
+        self.setCheckable(True)
+        self.setToolTip(name)
+        self.setAccessibleName(name)
+        self.setFixedSize(34, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        _n, a, b = THEMES[self.key]
+        if self.isChecked() or self.hasFocus():
+            p.setPen(QPen(QColor(T["text"] if self.isChecked()
+                                 else T["faint"]), 2))
+            p.drawEllipse(QRectF(2, 2, 30, 30))
+        p.setPen(Qt.PenStyle.NoPen)
+        box = QRectF(6, 6, 22, 22)
+        p.setBrush(QColor(a))
+        p.drawPie(box, 45 * 16, 180 * 16)
+        p.setBrush(QColor(b))
+        p.drawPie(box, 225 * 16, 180 * 16)
+
+
+# --- Window -----------------------------------------------------------------------------
 
 class MainWindow(QMainWindow):
-    def __init__(self, theme=None):
+    def __init__(self, backend, theme=DEFAULT_THEME, demo=False):
         super().__init__()
-        self.theme_key = theme if theme in THEMES else DEFAULT_THEME
-        self.theme = THEMES[self.theme_key]
-        self.setWindowTitle("FrostByte")
-        self.resize(1000, 800)
-        self.setMinimumSize(920, 520)
-        self.bridge = DaemonBridge()
-        self.bridge.status.connect(self.on_status)
-        self.bridge.lost.connect(self.on_lost)
-        self._syncing = False
-        self._curves_loaded = False
-        self._build_ui()
+        self.demo = demo
+        self.setWindowTitle("FrostByte" + (" (demo)" if demo else ""))
+        self.resize(1080, 760)
+        self.setMinimumSize(1000, 720)
+        self.link = Link(backend)
+        self.link.status.connect(self.on_status)
+        self.link.lost.connect(self.on_lost)
+        self.link.failed.connect(self.on_failed)
+
+        root = QWidget()
+        row = QHBoxLayout(root)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        side = QWidget()
+        side.setObjectName("side")
+        side.setFixedWidth(196)
+        nav = QVBoxLayout(side)
+        nav.setContentsMargins(14, 22, 14, 20)
+        nav.setSpacing(4)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(10, 0, 0, 16)
+        icon = QIcon(ICON_PATH).pixmap(QSize(24, 24))
+        if not icon.isNull():
+            mark = label()
+            mark.setPixmap(icon)
+            brand.addWidget(mark)
+        brand.addWidget(label("FrostByte", "brand"), 1)
+        nav.addLayout(brand)
+
+        right = QVBoxLayout()
+        right.setSpacing(0)
+        self.banner = label("", "banner", wrap=True)
+        self.banner.hide()
+        self.toast = label("", "toast", wrap=True)
+        self.toast.hide()
+        self.toast_timer = QTimer(self, singleShot=True, interval=6000)
+        self.toast_timer.timeout.connect(self.toast.hide)
+        self.stack = QStackedWidget()
+        right.addWidget(self.banner)
+        right.addWidget(self.stack, 1)
+        right.addWidget(self.toast)
+
+        self.overview = Overview(self.link)
+        self.curves = Curves(self.link)
+        self.graphics = Graphics(self.link)
+        self.settings = Settings(self.link)
+        self.pages = (self.overview, self.curves, self.graphics, self.settings)
+        self.nav = QButtonGroup(self)
+        for i, (text, page) in enumerate(zip(
+                ("Overview", "Fan curves", "Graphics card", "Settings"),
+                self.pages)):
+            self.stack.addWidget(page)
+            b = QPushButton(text)
+            b.setObjectName("nav")
+            b.setCheckable(True)
+            b.setShortcut(f"Ctrl+{i + 1}")
+            b.clicked.connect(lambda _c, n=i: self.go(n))
+            self.nav.addButton(b, i)
+            nav.addWidget(b)
+        nav.addStretch(1)
+        self.state = label("Connecting\N{HORIZONTAL ELLIPSIS}", "muted", wrap=True)
+        self.state.setContentsMargins(10, 0, 0, 0)
+        nav.addWidget(self.state)
+        row.addWidget(side)
+        row.addLayout(right, 1)
+        self.setCentralWidget(root)
+        self.settings.themed.connect(self.apply_theme)
+
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self.link.poll)
+        self.gpu_timer = QTimer(self, interval=2500)
+        self.gpu_timer.timeout.connect(self.link.poll_gpu)
         self._build_tray()
-        self._start_instance_server()
-        self.theme_btns[self.theme_key].setChecked(True)
-        self._gpu_timer = QTimer(self)
-        self._gpu_timer.timeout.connect(self._gpu_poll)
-        self._gpu_timer.start(2500)
-        self._gpu_poll()
+        self.apply_theme(theme if theme in THEMES else DEFAULT_THEME, False)
+        self.go(0)
 
-    # ---------------------------------------------- single instance / toggle
+    def go(self, i):
+        self.nav.button(i).setChecked(True)
+        self.stack.setCurrentIndex(i)
+        self._pace()
 
-    def _start_instance_server(self):
-        self.server = QLocalServer(self)
-        QLocalServer.removeServer(SINGLE_INSTANCE_NAME)  # stale socket
-        if self.server.listen(SINGLE_INSTANCE_NAME):
-            self.server.newConnection.connect(self._on_instance_msg)
+    def _pace(self):
+        """Poll only what is on screen; nvidia-smi keeps the dGPU awake."""
+        seen = self.isVisible() and not self.isMinimized()
+        for timer, want, first in (
+                (self.timer, seen, self.link.poll),
+                (self.gpu_timer,
+                 seen and self.stack.currentWidget() is self.graphics,
+                 self.link.poll_gpu)):
+            if want and not timer.isActive():
+                first()
+                timer.start()
+            elif not want:
+                timer.stop()
 
-    def _on_instance_msg(self):
-        while self.server.hasPendingConnections():
-            sock = self.server.nextPendingConnection()
-            sock.readyRead.connect(lambda s=sock: self._toggle(s))
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._pace()
 
-    def _toggle(self, sock):
-        sock.readAll()
-        sock.disconnectFromServer()
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._pace()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == e.Type.WindowStateChange:
+            self._pace()
+
+    def apply_theme(self, key, save=True):
+        load_theme(key)
+        QApplication.instance().setStyleSheet(stylesheet())
+        self.settings.show_theme(key)
+        for w in self.findChildren(QWidget):
+            w.update()
+        if save and not self.demo:
+            QSettings("FrostByte", "FrostByte").setValue("theme", key)
+
+    # -- status ---------------------------------------------------------------
+
+    def _banner(self, text):
+        self.banner.setText(text)
+        self.banner.setVisible(bool(text))
+
+    def on_status(self, s):
+        self.stack.setEnabled(True)
+        for page in self.pages:
+            page.sync(s)
+        if not s["driver_present"]:
+            self._banner("The Acer fan driver isn't loaded, so fan control is "
+                         "off. Run \"dkms status\" to check it.")
+        elif s["safety_override"]:
+            self._banner("Safety limit reached. Both fans stay at full speed "
+                         "until the laptop cools down.")
+        else:
+            self._banner("")
+        self.state.setText("Demo data" if self.demo else "Service running")
+
+    def on_lost(self, _why):
+        self.stack.setEnabled(False)
+        for page in self.pages:
+            page.lost()
+        self._banner("FrostByte's background service isn't answering. Start it "
+                     "with: sudo systemctl start frostbyte-daemon")
+        self.state.setText("Service offline")
+
+    def on_failed(self, why):
+        self.toast.setText(f"That change wasn't applied: {why}")
+        self.toast.show()
+        self.toast_timer.start()
+
+    # -- tray and single instance -----------------------------------------------
+
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(QIcon(ICON_PATH), self)
+        self.tray.setToolTip("FrostByte")
+        self.menu = QMenu()
+        for text, fn in (
+                ("Open FrostByte", self.bring_up), (None, None),
+                ("Fans: Auto", lambda: self.link.send(cmd="set_mode", mode="auto")),
+                ("Fans: Curve", lambda: self.link.send(cmd="set_mode", mode="curve")),
+                ("Fans: Max", lambda: self.link.send(cmd="set_mode", mode="max")),
+                (None, None), ("Quit", QApplication.instance().quit)):
+            if text is None:
+                self.menu.addSeparator()
+                continue
+            act = QAction(text, self)
+            act.triggered.connect(lambda _c=False, f=fn: f())
+            self.menu.addAction(act)
+        self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(
+            lambda r: self.toggle()
+            if r == QSystemTrayIcon.ActivationReason.Trigger else None)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+
+    def bring_up(self):
+        self.setWindowState(self.windowState()
+                            & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def toggle(self):
         if self.isVisible() and not self.isMinimized():
             self.hide()
         else:
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
+            self.bring_up()
+
+    def listen(self):
+        self.server = QLocalServer(self)
+        QLocalServer.removeServer(INSTANCE)        # stale socket
+        if self.server.listen(INSTANCE):
+            self.server.newConnection.connect(self._incoming)
+
+    def _incoming(self):
+        while self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+
+            def read(s=sock):
+                msg = bytes(s.readAll())
+                if msg:
+                    self.bring_up() if msg == b"show" else self.toggle()
+                    s.disconnectFromServer()
+            sock.readyRead.connect(read)
+            if sock.bytesAvailable():
+                read()
 
     def closeEvent(self, event):
-        # Closing hides to the tray instead of quitting (Quit lives in the
-        # tray menu) so the NitroSense key can always bring the window back.
-        if self.tray.isVisible():
+        # Keep running in the tray so the NitroSense key can bring it back -
+        # but only where a tray actually exists.
+        if not self.demo and QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
             self.hide()
         else:
             event.accept()
-
-    def apply_theme(self, key):
-        """Switch themes live and remember the choice per user."""
-        if key not in THEMES:
-            return
-        self.theme_key = key
-        self.theme = THEMES[key]
-        QApplication.instance().setStyleSheet(make_stylesheet(self.theme))
-        self.logo.setStyleSheet(
-            f"font-size: 22px; font-weight: 800; color: {self.theme['accent']};")
-        for tile in self.mode_tiles.values():
-            tile.set_theme(self.theme)
-        self.cpu_gauge.set_theme(self.theme)
-        self.gpu_gauge.set_theme(self.theme)
-        for frame in self._frames:
-            frame.set_theme(self.theme)
-        self.cpu_row.set_theme(self.theme)
-        self.gpu_row.set_theme(self.theme)
-        self.graph.set_theme(self.theme)
-        for k, b in self.theme_btns.items():
-            b.setChecked(k == key)
-        QSettings("FrostByte", "FrostByte").setValue("theme", key)
-
-    # ------------------------------------------------------------------ UI
-
-    def _build_ui(self):
-        self._frames = []
-        root = QWidget()
-        lay = QVBoxLayout(root)
-
-        # Header
-        head = QHBoxLayout()
-        self.logo = QLabel("❄ FrostByte")
-        self.logo.setStyleSheet(f"font-size: 22px; font-weight: 800; color: {self.theme['accent']};")
-        head.addWidget(self.logo)
-        head.addStretch(1)
-        head.addWidget(QLabel("Theme:"))
-        self.theme_btns = {}
-        for key, t in THEMES.items():
-            sw = QPushButton()
-            sw.setCheckable(True)
-            sw.setToolTip(t["label"])
-            sw.setFixedSize(30, 30)
-            lite = QColor(t["accent"]).lighter(140).name()
-            sw.setStyleSheet(
-                "QPushButton { border-radius: 15px; border: 2px solid #2a3140;"
-                f" background: qlineargradient(x1:0, y1:0, x2:1, y2:1,"
-                f" stop:0 {t['accent']}, stop:1 {lite}); }}"
-                "QPushButton:checked { border: 2px solid #ffffff; }")
-            sw.clicked.connect(lambda _c, k=key: self.apply_theme(k))
-            self.theme_btns[key] = sw
-            head.addWidget(sw)
-        head.addSpacing(12)
-        self.power_lbl = QLabel("")
-        self.power_lbl.setObjectName("muted")
-        head.addWidget(self.power_lbl)
-        lay.addLayout(head)
-
-        # Body: left control column + right gauges
-        body = QHBoxLayout()
-
-        left = QVBoxLayout()
-        cap = QLabel("FAN MODE")
-        cap.setObjectName("title")
-        left.addWidget(cap)
-        self.mode_tiles = {}
-        for key, label, kind in (("auto", "Auto", "auto"),
-                                 ("curve", "Curve", "curve"),
-                                 ("manual", "Manual", "manual"),
-                                 ("max", "MAX", "max")):
-            tile = ModeTile(key, label, kind, self.theme)
-            tile.clicked.connect(lambda _c, m=key: self._send(
-                {"cmd": "set_mode", "mode": m}))
-            self.mode_tiles[key] = tile
-            left.addWidget(tile)
-
-        left.addSpacing(14)
-        cap2 = QLabel("THERMAL PROFILE")
-        cap2.setObjectName("title")
-        left.addWidget(cap2)
-        self.profile_btns = {}
-        for name in ("quiet", "balanced", "performance"):
-            b = QPushButton(name.capitalize())
-            b.setObjectName("tile")
-            b.setCheckable(True)
-            b.clicked.connect(lambda _c, n=name: self._send(
-                {"cmd": "set_profile", "profile": n}))
-            self.profile_btns[name] = b
-            left.addWidget(b)
-        left.addStretch(1)
-
-        leftw = QWidget()
-        leftw.setLayout(left)
-        leftw.setFixedWidth(210)
-        body.addWidget(leftw)
-
-        right = QVBoxLayout()
-        gauges = QHBoxLayout()
-        self.cpu_gauge = GaugeWidget("CPU FAN", self.theme)
-        self.gpu_gauge = GaugeWidget("GPU FAN", self.theme)
-        for g in (self.cpu_gauge, self.gpu_gauge):
-            frame = AngledFrame(self.theme)
-            frame.setMinimumHeight(300)
-            frame.setMaximumHeight(320)
-            fl = QVBoxLayout(frame)
-            fl.setContentsMargins(12, 10, 12, 8)
-            fl.addWidget(g)
-            self._frames.append(frame)
-            gauges.addWidget(frame)
-        right.addLayout(gauges)
-
-        self.cpu_row = SliderRow("CPU", self.theme)
-        self.gpu_row = SliderRow("GPU", self.theme)
-        self.cpu_row.changed.connect(lambda v: self._slider_changed("cpu", v))
-        self.gpu_row.changed.connect(lambda v: self._slider_changed("gpu", v))
-        hint = QLabel("Manual mode: 0% = firmware auto")
-        hint.setObjectName("muted")
-        right.addSpacing(8)
-        right.addWidget(self.cpu_row)
-        right.addWidget(self.gpu_row)
-        right.addWidget(hint)
-        right.addStretch(1)
-        body.addLayout(right, 1)
-        lay.addLayout(body)
-
-        # Temperature history
-        gframe = AngledFrame(self.theme)
-        gl = QVBoxLayout(gframe)
-        gl.setContentsMargins(14, 10, 14, 12)
-        glab = QLabel("TEMPERATURE HISTORY — 60s")
-        glab.setObjectName("title")
-        gl.addWidget(glab)
-        self.graph = Sparkline([self.theme["accent"], self.theme["accent2"]],
-                               theme=self.theme)
-        gl.addWidget(self.graph)
-        self._frames.append(gframe)
-        lay.addWidget(gframe)
-
-        # Dedicated GPU monitor + launch controls
-        ggframe = AngledFrame(self.theme)
-        ggl = QVBoxLayout(ggframe)
-        ggl.setContentsMargins(14, 10, 14, 12)
-        ggl.setSpacing(14)
-        self.gpu_title = QLabel("DEDICATED GPU")
-        self.gpu_title.setObjectName("title")
-        ggl.addWidget(self.gpu_title)
-        gstats = QHBoxLayout()
-        gstats.setSpacing(28)
-        self._gpu_vals = {}
-        for key, label in (("temperature.gpu", "TEMP °C"),
-                           ("power.draw", "POWER W"),
-                           ("clocks.sm", "CORE MHz"),
-                           ("utilization.gpu", "UTIL %"),
-                           ("memory.used", "VRAM MB")):
-            box = QVBoxLayout()
-            box.setSpacing(6)
-            v = QLabel("—")
-            v.setObjectName("gpuval")
-            l = QLabel(label)
-            l.setObjectName("muted")
-            box.addWidget(v)
-            box.addWidget(l)
-            self._gpu_vals[key] = v
-            gstats.addLayout(box)
-        gstats.addStretch(1)
-        ggl.addLayout(gstats)
-        self.gpu_procs = QLabel("no processes on dGPU")
-        self.gpu_procs.setObjectName("muted")
-        ggl.addWidget(self.gpu_procs)
-        gbtns = QHBoxLayout()
-        self.gpu_launch_btn = QPushButton("▶ Launch on RTX 3050…")
-        self.gpu_launch_btn.clicked.connect(self._gpu_launch)
-        gbtns.addWidget(self.gpu_launch_btn)
-        gbtns.addStretch(1)
-        ggl.addLayout(gbtns)
-        self._frames.append(ggframe)
-        lay.addWidget(ggframe)
-
-        # Advanced (collapsible): curves + extras
-        self.adv_btn = QToolButton()
-        self.adv_btn.setObjectName("adv")
-        self.adv_btn.setText("▸  ADVANCED — fan curves, battery && extras")
-        self.adv_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.adv_btn.setSizePolicy(QSizePolicy.Policy.Expanding,
-                                   QSizePolicy.Policy.Fixed)
-        self.adv_btn.setCheckable(True)
-        self.adv_btn.toggled.connect(self._toggle_advanced)
-        lay.addWidget(self.adv_btn)
-
-        self.adv_panel = QFrame()
-        self.adv_panel.setObjectName("card")
-        adv = QVBoxLayout(self.adv_panel)
-        curves = QHBoxLayout()
-        self.cpu_curve = CurveEditor("cpu", "CPU CURVE")
-        self.gpu_curve = CurveEditor("gpu", "GPU CURVE")
-        self.cpu_curve.applyRequested.connect(self._curve_apply)
-        self.gpu_curve.applyRequested.connect(self._curve_apply)
-        curves.addWidget(self.cpu_curve)
-        curves.addWidget(self.gpu_curve)
-        adv.addLayout(curves)
-        tog = QHBoxLayout()
-        self.limiter_chk = QCheckBox("Battery limiter (charge to 80%)")
-        self.limiter_chk.stateChanged.connect(
-            lambda st: self._send({"cmd": "set_limiter", "enabled": bool(st)}))
-        self.follow_chk = QCheckBox("Profile follows power source")
-        self.follow_chk.setChecked(True)
-        self.follow_chk.stateChanged.connect(
-            lambda st: self._send({"cmd": "set_follow_power",
-                                   "enabled": bool(st)}))
-        tog.addWidget(self.limiter_chk)
-        tog.addWidget(self.follow_chk)
-        tog.addStretch(1)
-        adv.addLayout(tog)
-        crit = QHBoxLayout()
-        clab = QLabel("Safety override — fans to 100% above (sustained ~6s):")
-        clab.setObjectName("muted")
-        crit.addWidget(clab)
-        self.cpu_crit = ThresholdControl("CPU", 85, 105, 95)
-        self.cpu_crit.valueChanged.connect(self._crit_changed)
-        self.gpu_crit = ThresholdControl("GPU", 75, 100, 88)
-        self.gpu_crit.valueChanged.connect(self._crit_changed)
-        crit.addWidget(self.cpu_crit)
-        crit.addWidget(self.gpu_crit)
-        crit.addStretch(1)
-        adv.addLayout(crit)
-        self.adv_panel.hide()
-        lay.addWidget(self.adv_panel)
-
-        # Wrap the whole dashboard in a scroll area so it pages vertically
-        # instead of squishing/overlapping when the window is short or maximised.
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(root)
-        self.setCentralWidget(scroll)
-
-        self.statusBar().showMessage("connecting to daemon…")
-
-    def _toggle_advanced(self, checked):
-        self.adv_panel.setVisible(checked)
-        self.adv_btn.setText(("▾  " if checked else "▸  ") +
-                             "ADVANCED — fan curves, battery && extras")
-
-    def _build_tray(self):
-        self.tray = QSystemTrayIcon(self)
-        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                 "frostbyte.svg")
-        self.tray.setIcon(QIcon(icon_path))
-        self.tray.setToolTip("FrostByte")
-        menu = QMenu()
-        show = QAction("Open FrostByte", self)
-        show.triggered.connect(self.showNormal)
-        menu.addAction(show)
-        for label, mode in (("Fans: Auto", "auto"), ("Fans: MAX", "max")):
-            act = QAction(label, self)
-            act.triggered.connect(lambda _c, m=mode: self._send(
-                {"cmd": "set_mode", "mode": m}))
-            menu.addAction(act)
-        menu.addSeparator()
-        quit_act = QAction("Quit", self)
-        quit_act.triggered.connect(QApplication.instance().quit)
-        menu.addAction(quit_act)
-        self.tray.setContextMenu(menu)
-        self.tray.activated.connect(
-            lambda reason: self.showNormal()
-            if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
-        self.tray.show()
-
-    # ------------------------------------------------------------ behaviour
-
-    def _send(self, payload):
-        try:
-            fb.request(payload, timeout=2.0)
-        except fb.DaemonError as exc:
-            self.statusBar().showMessage(f"daemon error: {exc}")
-
-    def _crit_changed(self, _value=0):
-        self._send({"cmd": "set_crit", "cpu": self.cpu_crit.value(),
-                    "gpu": self.gpu_crit.value()})
-
-    def _slider_changed(self, which, value):
-        s = getattr(self, "_last_status", None)
-        if not s:
-            return
-        cpu, gpu = s["fan_setting"]
-        cpu = value if which == "cpu" else (cpu or 0)
-        gpu = value if which == "gpu" else (gpu or 0)
-        self._send({"cmd": "set_fans", "cpu": cpu, "gpu": gpu})
-
-    def _curve_apply(self, which, points):
-        self._send({"cmd": "set_curve", "which": which, "points": points})
-        if self._last_status and self._last_status["mode"] != "curve":
-            self._send({"cmd": "set_mode", "mode": "curve"})
-
-    def on_lost(self):
-        self.statusBar().showMessage(
-            "daemon unreachable - is frostbyte-daemon.service running?")
-
-    def on_status(self, s):
-        self._last_status = s
-        if self._syncing:
-            return
-        self._syncing = True
-        try:
-            if not s["driver_present"]:
-                self.statusBar().showMessage(
-                    "DRIVER MISSING - acer-wmi sense interface not found")
-            else:
-                self.statusBar().showMessage(
-                    f"driver {s['driver_version'] or s['driver_name']}  |  "
-                    f"daemon {s['daemon_version']}")
-
-            ac = s["ac_online"]
-            self.power_lbl.setText(
-                "🔌 AC power" if ac else "🔋 Battery" if ac is False else "")
-
-            mode = s["mode"]
-            for m, b in self.mode_tiles.items():
-                b.setChecked(m == mode)
-            for name, b in self.profile_btns.items():
-                b.setChecked(name == s["profile"])
-
-            cpu, gpu = s["fan_setting"]
-            manual = mode == "manual"
-            self.cpu_gauge.set_state(s["cpu_rpm"], s["cpu_temp"], cpu)
-            self.gpu_gauge.set_state(s["gpu_rpm"], s["gpu_temp"], gpu)
-            self.cpu_row.set_state(cpu, manual)
-            self.gpu_row.set_state(gpu, manual)
-            self.graph.push(s["cpu_temp"], s["gpu_temp"])
-
-            # Load curves once so polling never clobbers an in-progress edit;
-            # the daemon echoes back applied curves through get_status anyway.
-            if not self._curves_loaded:
-                self.cpu_curve.set_points(s["config"]["cpu_curve"])
-                self.gpu_curve.set_points(s["config"]["gpu_curve"])
-                self._curves_loaded = True
-
-            if s.get("battery_limiter") is None:
-                self.limiter_chk.setEnabled(False)
-            else:
-                self.limiter_chk.setChecked(bool(s["battery_limiter"]))
-            self.follow_chk.setChecked(
-                bool(s["config"]["follow_power_source"]))
-            self.cpu_crit.setValue(int(s["config"].get("cpu_crit", 95)))
-            self.gpu_crit.setValue(int(s["config"].get("gpu_crit", 88)))
-
-            if s["safety_override"]:
-                self.statusBar().showMessage(
-                    "⚠ SAFETY OVERRIDE - temperatures critical, fans at 100%")
-        finally:
-            self._syncing = False
-
-    # ------------------------------------------------------------------ GPU
-
-    def _gpu_poll(self):
-        st = fb_gpu.gpu_status()
-        if st is None:
-            self.gpu_title.setText("DEDICATED GPU — not detected")
-            for v in self._gpu_vals.values():
-                v.setText("—")
-            self.gpu_procs.setText("nvidia-smi unavailable")
-            self.gpu_launch_btn.setEnabled(False)
-            return
-        self.gpu_launch_btn.setEnabled(True)
-        name = st.get("name", "NVIDIA GPU").replace("NVIDIA GeForce ", "")
-        self.gpu_title.setText(f"DEDICATED GPU — {name.upper()}")
-
-        def _fmt(raw, suffix=""):
-            if not raw or raw in ("[N/A]", "N/A"):
-                return "—"
-            return f"{raw}{suffix}"
-
-        self._gpu_vals["temperature.gpu"].setText(
-            _fmt(st.get("temperature.gpu"), "°C"))
-        self._gpu_vals["power.draw"].setText(_fmt(st.get("power.draw"), "W"))
-        self._gpu_vals["clocks.sm"].setText(_fmt(st.get("clocks.sm"), "MHz"))
-        self._gpu_vals["utilization.gpu"].setText(
-            _fmt(st.get("utilization.gpu"), "%"))
-        used, total = st.get("memory.used"), st.get("memory.total")
-        if used and used not in ("[N/A]", "N/A"):
-            vram = (f"{used} / {total} MB"
-                    if total and total not in ("[N/A]", "N/A")
-                    else f"{used} MB")
-        else:
-            vram = "—"
-        self._gpu_vals["memory.used"].setText(vram)
-        procs = fb_gpu.gpu_processes()
-        if procs:
-            self.gpu_procs.setText(
-                "on dGPU: " + ", ".join(
-                    f"{p['name']} (pid {p['pid']})" for p in procs))
-        else:
-            self.gpu_procs.setText("no processes on dGPU")
-
-    def _gpu_launch(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Launch on RTX 3050")
-        lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("Executable (path or command + optional args):"))
-        row = QHBoxLayout()
-        cmd_edit = QLineEdit()
-        cmd_edit.setPlaceholderText("/path/to/game  or  app")
-        browse = QPushButton("Browse…")
-        row.addWidget(cmd_edit, 1)
-        row.addWidget(browse)
-        lay.addLayout(row)
-        hint = QLabel("Runs via PRIME render offload on the NVIDIA dGPU.")
-        hint.setObjectName("muted")
-        lay.addWidget(hint)
-        btns = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(dlg.accept)
-        btns.rejected.connect(dlg.reject)
-        lay.addWidget(btns)
-
-        def _pick():
-            path, _filt = QFileDialog.getOpenFileName(
-                dlg, "Select application or game", "/usr/bin", "All files (*)")
-            if path:
-                cmd_edit.setText(path)
-
-        browse.clicked.connect(_pick)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        cmd = cmd_edit.text().strip()
-        if not cmd:
-            return
-        try:
-            argv = shlex.split(cmd)
-        except ValueError:
-            self.statusBar().showMessage("couldn't parse command")
-            return
-        try:
-            fb_gpu.launch_on_gpu(argv)
-            self.statusBar().showMessage(f"launched on RTX 3050: {argv[0]}")
-        except OSError as exc:
-            self.statusBar().showMessage(f"launch failed: {exc}")
+            QApplication.instance().quit()
 
 
-def main(theme=None):
+def main():
+    demo = "--demo" in sys.argv
     app = QApplication(sys.argv)
     app.setApplicationName("FrostByte")
-    if theme is None:
-        theme = QSettings("FrostByte", "FrostByte").value(
-            "theme", DEFAULT_THEME)
-    app.setStyleSheet(make_stylesheet(THEMES.get(theme, THEMES[DEFAULT_THEME])))
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "frostbyte.svg")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    app.setDesktopFileName("frostbyte")
+    app.setStyle("Fusion")
+    font = QFont()
+    font.setFamilies(["IBM Plex Sans", "Inter", "Noto Sans", "sans-serif"])
+    app.setFont(font)
+    app.setWindowIcon(QIcon(ICON_PATH))
+    app.setQuitOnLastWindowClosed(False)
 
-    # Single instance: if FrostByte is already running, ask it to toggle
-    # its window (this is what the NitroSense key ultimately triggers).
-    probe = QLocalSocket()
-    probe.connectToServer(SINGLE_INSTANCE_NAME)
-    if probe.waitForConnected(300):
-        probe.write(b"toggle")
-        probe.flush()
-        probe.waitForBytesWritten(300)
-        probe.disconnectFromServer()
-        sys.exit(0)
+    if not demo:
+        probe = QLocalSocket()
+        probe.connectToServer(INSTANCE)
+        if probe.waitForConnected(300):
+            probe.write(b"show" if "--show" in sys.argv else b"toggle")
+            probe.waitForBytesWritten(300)
+            probe.disconnectFromServer()
+            return 0
 
-    win = MainWindow(theme)
+    theme = QSettings("FrostByte", "FrostByte").value("theme", DEFAULT_THEME)
+    win = MainWindow(DemoBackend() if demo else DaemonBackend(), theme, demo)
+    if not demo:
+        win.listen()
     win.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    win.link.close()
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
