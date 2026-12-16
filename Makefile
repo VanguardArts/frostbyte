@@ -3,10 +3,11 @@
 #   make tarball  -> dist/frostbyte-<ver>.tar.gz      (source, any distro)
 #   make dist     -> both
 #   make clean    -> remove dist/
+#   make test     -> daemon tests (fake hardware, no root)
 
 VERSION := $(shell grep -Po 'FROSTBYTE_VERSION = "\K[^"]+' common/frostbyte_common.py)
 
-.PHONY: deb rpm pkg tarball dist clean
+.PHONY: deb rpm pkg tarball dist clean test
 
 deb:
 	./packaging/build-deb.sh
@@ -24,6 +25,9 @@ tarball:
 	@echo "dist/frostbyte-$(VERSION).tar.gz"
 
 dist: deb tarball
+
+test:
+	python3 -m unittest discover -s tests
 
 clean:
 	rm -rf dist

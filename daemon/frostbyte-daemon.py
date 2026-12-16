@@ -34,10 +34,12 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -67,6 +69,9 @@ CPU_TEMP_CRIT = 95       # degC: default crit threshold (configurable, [safety])
 GPU_TEMP_CRIT = 88
 CRIT_RELEASE_HYST = 8     # release override when below crit minus this
 CRIT_SUSTAIN_TICKS = 3   # consecutive polls above crit before fans go 100%
+SENSOR_LOST_TICKS = 3    # polls without a reading before a sensor counts as lost
+REASSERT_TICKS = 15      # rewrite manual/curve/max settings this often (~30 s)
+CPU_SENSORS = ("coretemp", "k10temp", "zenpower")   # Intel, AMD, AMD (3rd party)
 
 DEFAULT_CPU_CURVE = [(40, 20), (55, 30), (65, 45), (75, 65), (85, 85), (93, 100)]
 DEFAULT_GPU_CURVE = [(40, 20), (55, 35), (65, 55), (75, 75), (85, 100)]
@@ -125,6 +130,13 @@ class Hardware:
     def available(self) -> bool:
         return self.sense_path is not None
 
+    def refresh(self):
+        """Re-detect if the driver was unloaded or reloaded underneath us."""
+        if ((self.sense_path and not os.path.isdir(self.sense_path)) or
+                (self.hwmon_dir and not os.path.isdir(self.hwmon_dir))):
+            log.warning("driver interface changed, detecting it again")
+            self.detect()
+
     # -- low level helpers -------------------------------------------------
 
     @staticmethod
@@ -136,19 +148,21 @@ class Hardware:
             return None
 
     @staticmethod
-    def _write_file(path, value) -> bool:
+    def _write_file(path, value, quiet=False) -> bool:
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(str(value))
             return True
         except OSError as exc:
-            log.error("write %s <- %r failed: %s", path, value, exc)
+            if not quiet:
+                log.error("write %s <- %r failed: %s", path, value, exc)
             return False
 
-    def _sense_write(self, attr, value) -> bool:
+    def _sense_write(self, attr, value, quiet=False) -> bool:
         if not self.sense_path:
             return False
-        return self._write_file(os.path.join(self.sense_path, attr), value)
+        return self._write_file(os.path.join(self.sense_path, attr), value,
+                                quiet)
 
     def _sense_read(self, attr):
         if not self.sense_path:
@@ -157,13 +171,10 @@ class Hardware:
 
     # -- fan control ---------------------------------------------------------
 
-    def set_fan_speed(self, cpu: int, gpu: int) -> bool:
+    def set_fan_speed(self, cpu: int, gpu: int, quiet=False) -> bool:
         cpu = max(0, min(100, int(cpu)))
         gpu = max(0, min(100, int(gpu)))
-        ok = self._sense_write("fan_speed", f"{cpu},{gpu}")
-        if ok:
-            log.info("fan_speed set to %d,%d", cpu, gpu)
-        return ok
+        return self._sense_write("fan_speed", f"{cpu},{gpu}", quiet)
 
     def get_fan_speed(self):
         raw = self._sense_read("fan_speed")
@@ -196,22 +207,53 @@ class Hardware:
                     gpu = rpm if gpu is None else gpu
         return cpu, gpu
 
-    @staticmethod
-    def cpu_temp():
-        """Package temperature from coretemp (degC, float or None)."""
+    def _driver_temp(self, channel):
+        """Temperature from the acer-wmi driver (degC, float or None)."""
+        if not self.hwmon_dir:
+            return None
+        val = self._read_file(
+            os.path.join(self.hwmon_dir, f"temp{channel}_input"))
+        try:
+            temp = int(val) / 1000.0
+        except (TypeError, ValueError):
+            return None
+        return temp if temp > 0 else None      # firmware reports 0 for "none"
+
+    def cpu_temp(self):
+        """CPU package temperature (degC, float or None)."""
         for d in glob.glob("/sys/class/hwmon/hwmon*"):
-            if Hardware._read_file(os.path.join(d, "name")) == "coretemp":
-                val = Hardware._read_file(os.path.join(d, "temp1_input"))
-                if val:
-                    try:
-                        return int(val) / 1000.0
-                    except ValueError:
-                        return None
-        return None
+            if self._read_file(os.path.join(d, "name")) in CPU_SENSORS:
+                try:
+                    return int(self._read_file(
+                        os.path.join(d, "temp1_input"))) / 1000.0
+                except (TypeError, ValueError):
+                    break
+        return self._driver_temp(1)
 
     @staticmethod
-    def gpu_temp():
-        """NVIDIA GPU temperature via nvidia-smi (degC, float or None)."""
+    def gpu_asleep() -> bool:
+        """True if there is an NVIDIA GPU and it is powered down.
+
+        Reading runtime_status does not wake the card.
+        """
+        states = []
+        for dev in glob.glob("/sys/bus/pci/devices/*"):
+            if (Hardware._read_file(os.path.join(dev, "vendor")) == "0x10de" and
+                    (Hardware._read_file(os.path.join(dev, "class")) or "")
+                    .startswith("0x03")):
+                states.append(Hardware._read_file(
+                    os.path.join(dev, "power", "runtime_status")))
+        return bool(states) and all(st == "suspended" for st in states)
+
+    def gpu_temp(self):
+        """GPU temperature (degC, float or None).
+
+        The driver's sensor comes first: every nvidia-smi call wakes the card
+        and stops it from powering down.
+        """
+        temp = self._driver_temp(2)
+        if temp is not None:
+            return temp
         try:
             out = subprocess.run(
                 ["nvidia-smi", "--query-gpu=temperature.gpu",
@@ -291,7 +333,82 @@ def evaluate_curve(points, temp):
 # Configuration
 # ---------------------------------------------------------------------------
 
+class CurveError(ValueError):
+    """A fan curve that must not be used."""
+
+
+def check_curve(points):
+    """Return [(temp, pct), ...] sorted by temperature, or raise CurveError."""
+    pts = []
+    for point in points:
+        try:
+            t, p = point
+            t, p = int(float(t)), int(float(p))
+        except (TypeError, ValueError, OverflowError):
+            raise CurveError(f"not a temp:speed pair: {point!r}") from None
+        if not 0 <= t <= 120:
+            raise CurveError(f"temperature {t} is outside 0-120")
+        if not 0 <= p <= 100:
+            raise CurveError(f"fan speed {p} is outside 0-100")
+        pts.append((t, p))
+    pts.sort()
+    if len(pts) < 2:
+        raise CurveError("a curve needs at least two points")
+    for (t0, p0), (t1, p1) in zip(pts, pts[1:]):
+        if t0 == t1:
+            raise CurveError(f"two points at {t0} degrees")
+        if p1 < p0:
+            raise CurveError(
+                f"fan speed falls from {p0}% to {p1}% as it gets hotter")
+    return pts
+
+
+def _int_between(lo, hi):
+    return lambda raw: max(lo, min(hi, int(raw.strip().rstrip("%"))))
+
+
+def _mode(raw):
+    if raw.strip().lower() not in ALL_MODES:
+        raise ValueError(f"unknown mode {raw!r}")
+    return raw.strip().lower()
+
+
+def _bool(raw):
+    return configparser.ConfigParser.BOOLEAN_STATES[raw.strip().lower()]
+
+
+def _curve(raw):
+    return check_curve([c.split(":") for c in raw.split(",") if c.strip()])
+
+
+def _curve_text(points):
+    return ",".join(f"{t}:{p}" for t, p in points)
+
+
 class Config:
+    """Settings in CONFIG_PATH, which the user may also edit by hand.
+
+    Loading never fails: a bad value is logged and its default used, because
+    a daemon that won't start can't protect the machine. Saving rewrites only
+    the settings changed through the daemon, so comments, other sections and
+    hand edits made since startup survive.
+    """
+
+    # section, key, attribute, parse, format
+    FIELDS = (
+        ("fans", "mode", "mode", _mode, str),
+        ("fans", "manual_cpu", "manual_cpu", _int_between(0, 100), str),
+        ("fans", "manual_gpu", "manual_gpu", _int_between(0, 100), str),
+        ("curves", "cpu", "cpu_curve", _curve, _curve_text),
+        ("curves", "gpu", "gpu_curve", _curve, _curve_text),
+        ("profiles", "ac", "profile_ac", str.strip, str),
+        ("profiles", "battery", "profile_battery", str.strip, str),
+        ("profiles", "follow_power_source", "follow_power_source", _bool,
+         lambda v: "true" if v else "false"),
+        ("safety", "cpu_crit", "cpu_crit", _int_between(85, 105), str),
+        ("safety", "gpu_crit", "gpu_crit", _int_between(75, 100), str),
+    )
+
     def __init__(self):
         self.mode = MODE_AUTO
         self.manual_cpu = 50
@@ -303,90 +420,108 @@ class Config:
         self.follow_power_source = True
         self.cpu_crit = CPU_TEMP_CRIT
         self.gpu_crit = GPU_TEMP_CRIT
+        self._stored = self._values()
+
+    def _values(self):
+        return {(sec, key): fmt(getattr(self, attr))
+                for sec, key, attr, _parse, fmt in self.FIELDS}
 
     @staticmethod
-    def _parse_points(raw, fallback):
-        pts = []
-        for chunk in str(raw).split(","):
-            chunk = chunk.strip()
-            if not chunk or ":" not in chunk:
-                continue
-            t, p = chunk.split(":", 1)
-            try:
-                pts.append((int(float(t)), int(float(p))))
-            except ValueError:
-                continue
-        pts = [(t, max(0, min(100, p))) for t, p in pts if 0 <= t <= 120]
-        pts.sort()
-        return pts if len(pts) >= 2 else list(fallback)
+    def _read():
+        """Return (text, parser); parser is None if the text is unusable."""
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            text = fh.read()
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            parser.read_string(text)
+        except configparser.Error as exc:
+            log.error("cannot parse %s: %s", CONFIG_PATH, exc)
+            return text, None
+        return text, parser
 
     @classmethod
     def load(cls):
         cfg = cls()
-        if not os.path.exists(CONFIG_PATH):
-            return cfg
-        parser = configparser.ConfigParser()
         try:
-            parser.read(CONFIG_PATH)
-        except configparser.Error as exc:
-            log.error("cannot parse %s: %s (using defaults)", CONFIG_PATH, exc)
+            _text, parser = cls._read()
+        except FileNotFoundError:
             return cfg
-        if parser.has_option("fans", "mode"):
-            mode = parser.get("fans", "mode").strip().lower()
-            if mode in ALL_MODES:
-                cfg.mode = mode
-        if parser.has_option("fans", "manual_cpu"):
-            cfg.manual_cpu = parser.getint("fans", "manual_cpu",
-                                           fallback=cfg.manual_cpu)
-        if parser.has_option("fans", "manual_gpu"):
-            cfg.manual_gpu = parser.getint("fans", "manual_gpu",
-                                           fallback=cfg.manual_gpu)
-        if parser.has_option("curves", "cpu"):
-            cfg.cpu_curve = cls._parse_points(
-                parser.get("curves", "cpu"), DEFAULT_CPU_CURVE)
-        if parser.has_option("curves", "gpu"):
-            cfg.gpu_curve = cls._parse_points(
-                parser.get("curves", "gpu"), DEFAULT_GPU_CURVE)
-        if parser.has_option("profiles", "ac"):
-            cfg.profile_ac = parser.get("profiles", "ac").strip()
-        if parser.has_option("profiles", "battery"):
-            cfg.profile_battery = parser.get("profiles", "battery").strip()
-        if parser.has_option("profiles", "follow_power_source"):
-            cfg.follow_power_source = parser.getboolean(
-                "profiles", "follow_power_source", fallback=True)
-        if parser.has_option("safety", "cpu_crit"):
-            cfg.cpu_crit = max(85, min(105, parser.getint(
-                "safety", "cpu_crit", fallback=CPU_TEMP_CRIT)))
-        if parser.has_option("safety", "gpu_crit"):
-            cfg.gpu_crit = max(75, min(100, parser.getint(
-                "safety", "gpu_crit", fallback=GPU_TEMP_CRIT)))
+        except (OSError, UnicodeDecodeError) as exc:
+            log.error("cannot read %s: %s (using defaults)", CONFIG_PATH, exc)
+            return cfg
+        if parser is None:
+            return cfg
+        for sec, key, attr, parse, _fmt in cls.FIELDS:
+            if not parser.has_option(sec, key):
+                continue
+            raw = parser.get(sec, key)
+            try:
+                setattr(cfg, attr, parse(raw))
+            except (ValueError, KeyError) as exc:
+                log.error("config [%s] %s = %s ignored, using %s: %s", sec,
+                          key, raw, _fmt(getattr(cfg, attr)), exc)
+        cfg._stored = cfg._values()
         return cfg
 
-    def save(self):
-        parser = configparser.ConfigParser()
-        parser["fans"] = {
-            "mode": self.mode,
-            "manual_cpu": str(self.manual_cpu),
-            "manual_gpu": str(self.manual_gpu),
-        }
-        parser["curves"] = {
-            "cpu": ",".join(f"{t}:{p}" for t, p in self.cpu_curve),
-            "gpu": ",".join(f"{t}:{p}" for t, p in self.gpu_curve),
-        }
-        parser["profiles"] = {
-            "ac": self.profile_ac,
-            "battery": self.profile_battery,
-            "follow_power_source": "true" if self.follow_power_source else "false",
-        }
-        parser["safety"] = {
-            "cpu_crit": str(self.cpu_crit),
-            "gpu_crit": str(self.gpu_crit),
-        }
-        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-        tmp = CONFIG_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            parser.write(fh)
-        os.replace(tmp, CONFIG_PATH)
+    @staticmethod
+    def _edit(text, changes):
+        """Set {(section, key): value} in INI text, touching nothing else."""
+        lines, left, section, header = text.splitlines(), dict(changes), None, {}
+        for i, line in enumerate(lines):
+            head = re.match(r"\[([^]]+)\]", line)
+            if head:
+                section = head.group(1)
+                header[section] = i
+                continue
+            option = re.match(r"([^\s#;=:][^=:]*?)(\s*[=:]\s*)", line)
+            if option:
+                where = (section, option.group(1).lower())
+                if where in changes:
+                    lines[i] = option.group(1) + option.group(2) + changes[where]
+                    left.pop(where, None)
+        missing = {}
+        for (sec, key), value in left.items():
+            missing.setdefault(sec, []).append(f"{key} = {value}")
+        for sec in sorted((x for x in missing if x in header),
+                          key=header.get, reverse=True):
+            lines[header[sec] + 1:header[sec] + 1] = missing[sec]
+        for sec, new in missing.items():
+            if sec not in header:
+                lines += ([""] if lines else []) + [f"[{sec}]"] + new
+        return "\n".join(lines) + "\n"
+
+    def save(self) -> bool:
+        """Write settings changed since the last load or save."""
+        values = self._values()
+        changes = {k: v for k, v in values.items() if v != self._stored[k]}
+        tmp = None
+        try:
+            try:
+                text, parser = self._read()
+            except FileNotFoundError:
+                text, parser, changes = "", True, values
+            if not changes:
+                return True
+            if parser is None:       # unusable file: keep a copy, start fresh
+                os.replace(CONFIG_PATH, CONFIG_PATH + ".broken")
+                log.error("kept the unreadable config as %s.broken", CONFIG_PATH)
+                text, changes = "", values
+            folder = os.path.dirname(CONFIG_PATH)
+            os.makedirs(folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".frostbyte.conf.")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(self._edit(text, changes))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, CONFIG_PATH)
+        except (OSError, UnicodeDecodeError) as exc:
+            log.error("cannot save %s: %s", CONFIG_PATH, exc)
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+            return False
+        self._stored = values
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -398,87 +533,169 @@ class FrostByteDaemon:
         self.hw = Hardware()
         self.config = Config.load()
         self.mode = self.config.mode
-        self.lock = threading.Lock()
+        # Guards mode, config and fan state. Reentrant because the signal
+        # handler runs on the main thread, possibly in the middle of tick().
+        self.lock = threading.RLock()
         self.running = True
         self.safety_override = False
         self._crit_streak = 0           # consecutive polls above crit temps
-        self.last_applied = None        # last (cpu,gpu) actually written
+        self.temps = {"cpu": None, "gpu": None}     # readings of the last poll
+        self.gpu_asleep = False
+        self._seen = set()              # sensors that have worked at least once
+        self._missing = {"cpu": 0, "gpu": 0}    # polls since the last reading
+        self.last_applied = None        # last (cpu,gpu) written successfully
+        self.fan_error = False          # the last fan write failed
+        self._since_write = 0           # polls since the last fan write
+        self._sleep_offset = self._suspended_seconds()
         self.last_ac = None             # last observed AC state
         self.server_sock = None
         self._retry_counter = 0
 
-    # -- control application --------------------------------------------------
+    # -- fan control ----------------------------------------------------------
 
-    def _apply_fans(self, cpu, gpu):
-        if self.last_applied == (cpu, gpu):
-            return
-        if self.hw.set_fan_speed(cpu, gpu):
-            self.last_applied = (cpu, gpu)
+    @staticmethod
+    def _suspended_seconds():
+        """Total time this boot spent suspended."""
+        return (time.clock_gettime(time.CLOCK_BOOTTIME) -
+                time.clock_gettime(time.CLOCK_MONOTONIC))
 
-    def apply_mode(self):
-        """Push the current mode's fan setting to the hardware."""
-        if not self.hw.available:
-            return
+    def _apply_fans(self, cpu, gpu, force=False):
+        """Write a fan setting; a failure is retried by the next tick()."""
+        want = (cpu, gpu)
+        if want == self.last_applied and not force:
+            return True
+        self._since_write = 0
+        if self.hw.set_fan_speed(cpu, gpu, quiet=self.fan_error):
+            if want != self.last_applied:
+                log.info("fan_speed set to %d,%d", cpu, gpu)
+            self.last_applied, self.fan_error = want, False
+            return True
+        self.last_applied, self.fan_error = None, True
+        return False
+
+    def _sensor_lost(self, which):
+        return (which in self._seen and
+                self._missing[which] >= SENSOR_LOST_TICKS)
+
+    def _fan_target(self, which):
+        """Speed for one fan in manual or curve mode (0 = firmware)."""
+        # Without a temperature the override can't protect this fan's chip, so
+        # let the firmware, which has its own sensors, run the fan.
+        if self._sensor_lost(which):
+            return 0
+        if self.mode == MODE_MANUAL:
+            return getattr(self.config, f"manual_{which}")
+        curve = getattr(self.config, f"{which}_curve")
+        if self.temps[which] is not None:
+            return int(evaluate_curve(curve, self.temps[which]))
+        if which == "gpu" and self.gpu_asleep:
+            return min(curve)[1]
+        if which in self._seen and self.last_applied:   # brief gap: hold
+            return self.last_applied[0 if which == "cpu" else 1]
+        return 0
+
+    def apply_mode(self, force=False):
+        """Push the setting for the current mode to the hardware."""
+        if not self.hw.available or "fan_speed" not in self.hw.features:
+            return False
+        if self.safety_override or self.mode == MODE_MAX:
+            want = (100, 100)
+        elif self.mode == MODE_AUTO:
+            want = (0, 0)
+        else:
+            want = (self._fan_target("cpu"), self._fan_target("gpu"))
+        return self._apply_fans(*want, force=force)
+
+    def _setting_in_doubt(self):
+        """True if the fans may no longer have the setting we last wrote.
+
+        The driver can't read it back from the firmware on every model, so
+        besides checking what can be seen, rewrite it now and then.
+        """
+        asleep = self._suspended_seconds()
+        if asleep - self._sleep_offset > 1:
+            self._sleep_offset = asleep
+            log.info("resumed from suspend, applying the fan setting again")
+            return True
         if self.safety_override:
-            self._apply_fans(100, 100)
-            return
-        if self.mode == MODE_AUTO:
-            self._apply_fans(0, 0)
-        elif self.mode == MODE_MAX:
-            self._apply_fans(100, 100)
-        elif self.mode == MODE_MANUAL:
-            self._apply_fans(self.config.manual_cpu, self.config.manual_gpu)
-        # MODE_CURVE is applied per-tick in tick()
+            return True
+        if self.last_applied and self.hw.get_fan_speed() != self.last_applied:
+            log.warning("fan setting was changed elsewhere, applying it again")
+            return True
+        return self.mode != MODE_AUTO and self._since_write >= REASSERT_TICKS
 
     # -- main loop --------------------------------------------------------------
 
+    def _read_sensors(self):
+        asleep = self.hw.gpu_asleep()
+        temps = {"cpu": self.hw.cpu_temp(),
+                 "gpu": None if asleep else self.hw.gpu_temp()}
+        return temps, asleep
+
+    def _note_sensors(self, temps, asleep):
+        self.temps, self.gpu_asleep = temps, asleep
+        for which, temp in temps.items():
+            if temp is not None or (which == "gpu" and asleep):
+                if self._sensor_lost(which):
+                    log.info("%s temperature is back", which)
+                self._missing[which] = 0
+                if temp is not None:
+                    self._seen.add(which)
+                continue
+            self._missing[which] += 1
+            if which in self._seen and \
+                    self._missing[which] == SENSOR_LOST_TICKS:
+                log.error("%s temperature lost, returning its fan to the "
+                          "firmware", which)
+
+    def _check_safety(self):
+        # Never let the machine cook because of a userspace bug. Requires
+        # SUSTAINED heat (CRIT_SUSTAIN_TICKS polls) so brief turbo transients
+        # don't slam the fans - the CPU's own thermal throttling safely
+        # absorbs those 1-2s spikes.
+        limits = {"cpu": self.config.cpu_crit, "gpu": self.config.gpu_crit}
+        # A sensor that worked before and gives nothing now is unknown: it
+        # neither ends a hot streak nor counts as cool.
+        unknown = [w for w in limits
+                   if w in self._seen and self._missing[w] > 0]
+        if any(self.temps[w] is not None and self.temps[w] >= limits[w]
+               for w in limits):
+            self._crit_streak += 1
+        elif not unknown:
+            self._crit_streak = 0
+        if not self.safety_override:
+            if self._crit_streak >= CRIT_SUSTAIN_TICKS:
+                self.safety_override = True
+                log.warning("SAFETY OVERRIDE: cpu=%s gpu=%s sustained %d polls "
+                            "- forcing fans to 100%%", self.temps["cpu"],
+                            self.temps["gpu"], self._crit_streak)
+        elif not unknown and all(
+                self.temps[w] is None or
+                self.temps[w] < limits[w] - CRIT_RELEASE_HYST for w in limits):
+            self.safety_override = False
+            self._crit_streak = 0
+            log.info("temperatures back to safe levels, releasing override")
+
     def tick(self):
-        if not self.hw.available:
-            self._retry_counter += 1
-            if self._retry_counter % 5 == 1:
-                log.warning("acer-wmi sense interface missing, retrying detection")
-            self.hw.detect()
-            if self.hw.available:
-                self.apply_mode()
-            return
-
-        cpu_temp = self.hw.cpu_temp()
-        gpu_temp = self.hw.gpu_temp()
-
-        # Safety override: never let the machine cook because of a userspace
-        # bug. Requires SUSTAINED heat (CRIT_SUSTAIN_TICKS polls) so brief
-        # turbo transients don't slam the fans - the CPU's own thermal
-        # throttling safely absorbs those 1-2s spikes.
-        cpu_crit, gpu_crit = self.config.cpu_crit, self.config.gpu_crit
-        crit_now = ((cpu_temp is not None and cpu_temp >= cpu_crit) or
-                    (gpu_temp is not None and gpu_temp >= gpu_crit))
-        self._crit_streak = self._crit_streak + 1 if crit_now else 0
-        if self._crit_streak >= CRIT_SUSTAIN_TICKS and not self.safety_override:
-            self.safety_override = True
-            log.warning("SAFETY OVERRIDE: cpu=%s gpu=%s sustained %d polls - "
-                        "forcing fans to 100%%",
-                        cpu_temp, gpu_temp, self._crit_streak)
-            self._apply_fans(100, 100)
-        elif self.safety_override:
-            cool_cpu = cpu_temp is None or cpu_temp < cpu_crit - CRIT_RELEASE_HYST
-            cool_gpu = gpu_temp is None or gpu_temp < gpu_crit - CRIT_RELEASE_HYST
-            if cool_cpu and cool_gpu:
-                self.safety_override = False
-                self._crit_streak = 0
+        self.hw.refresh()
+        temps, asleep = self._read_sensors()    # may be slow: not under lock
+        with self.lock:
+            self._note_sensors(temps, asleep)
+            self._check_safety()
+            if not self.hw.available:
+                self._retry_counter += 1
+                if self._retry_counter % 5 == 1:
+                    log.warning(
+                        "acer-wmi sense interface missing, retrying detection")
                 self.last_applied = None
-                log.info("temperatures back to safe levels, releasing override")
-                self.apply_mode()
+                if not self.hw.detect():
+                    return
+            self._since_write += 1
+            self.apply_mode(force=self._setting_in_doubt())
+            self._follow_power()
 
-        if not self.safety_override and self.mode == MODE_CURVE:
-            cpu_target = evaluate_curve(self.config.cpu_curve, cpu_temp)
-            gpu_target = evaluate_curve(self.config.gpu_curve, gpu_temp)
-            cur = self.last_applied or self.hw.get_fan_speed() or (None, None)
-            new_cpu = cpu_target if cpu_target is not None else cur[0]
-            new_gpu = gpu_target if gpu_target is not None else cur[1]
-            if new_cpu is not None and new_gpu is not None:
-                self._apply_fans(int(new_cpu), int(new_gpu))
-
-        # AC/battery profile memory
+    def _follow_power(self):
+        """AC/battery profile memory."""
         ac = self.hw.ac_online()
         if ac is not None and ac != self.last_ac:
             self.last_ac = ac
@@ -491,8 +708,6 @@ class FrostByteDaemon:
     # -- status ------------------------------------------------------------------
 
     def status(self):
-        cpu_temp = self.hw.cpu_temp()
-        gpu_temp = self.hw.gpu_temp()
         cpu_rpm, gpu_rpm = self.hw.fan_rpms()
         setting = self.hw.get_fan_speed() or [None, None]
         return {
@@ -502,8 +717,11 @@ class FrostByteDaemon:
             "driver_version": self.hw.driver_version,
             "sense_path": self.hw.sense_path,
             "features": sorted(self.hw.features),
-            "cpu_temp": cpu_temp,
-            "gpu_temp": gpu_temp,
+            "cpu_temp": self.temps["cpu"],      # at most one poll old
+            "gpu_temp": self.temps["gpu"],
+            "gpu_asleep": self.gpu_asleep,
+            "sensors_lost": [w for w in self.temps if self._sensor_lost(w)],
+            "fan_error": self.fan_error,
             "cpu_rpm": cpu_rpm,
             "gpu_rpm": gpu_rpm,
             "fan_setting": setting,
@@ -531,7 +749,16 @@ class FrostByteDaemon:
 
     # -- command dispatch ----------------------------------------------------------
 
+    def _apply_and_save(self):
+        """Carry out a user's fan choice. An active override stays in charge."""
+        applied = self.apply_mode(force=True)
+        return {"ok": True, "mode": self.mode, "applied": applied,
+                "safety_override": self.safety_override,
+                "saved": self.config.save()}
+
     def dispatch(self, req):
+        if not isinstance(req, dict):
+            return {"ok": False, "error": "request must be a JSON object"}
         cmd = req.get("cmd")
         if cmd == "ping":
             return {"ok": True, "version": FROSTBYTE_VERSION}
@@ -545,9 +772,7 @@ class FrostByteDaemon:
                     return {"ok": False, "error": f"bad mode {mode!r}"}
                 self.mode = mode
                 self.config.mode = mode
-                self.apply_mode()
-                self.config.save()
-                return {"ok": True, "mode": self.mode}
+                return self._apply_and_save()
 
             if cmd == "set_fans":
                 try:
@@ -561,10 +786,7 @@ class FrostByteDaemon:
                 self.config.mode = MODE_MANUAL
                 self.config.manual_cpu = cpu
                 self.config.manual_gpu = gpu
-                self.safety_override = False
-                self._apply_fans(cpu, gpu)
-                self.config.save()
-                return {"ok": True, "mode": self.mode}
+                return self._apply_and_save()
 
             if cmd == "set_profile":
                 profile = str(req.get("profile", "")).strip()
@@ -616,10 +838,10 @@ class FrostByteDaemon:
                 points = req.get("points")
                 if which not in ("cpu", "gpu") or not isinstance(points, list):
                     return {"ok": False, "error": "need which=cpu|gpu and points"}
-                fallback = (DEFAULT_CPU_CURVE if which == "cpu"
-                            else DEFAULT_GPU_CURVE)
-                parsed = Config._parse_points(
-                    ",".join(f"{t}:{p}" for t, p in points), fallback)
+                try:
+                    parsed = check_curve(points)
+                except CurveError as exc:
+                    return {"ok": False, "error": f"curve rejected: {exc}"}
                 if which == "cpu":
                     self.config.cpu_curve = parsed
                 else:
@@ -679,10 +901,13 @@ class FrostByteDaemon:
     def shutdown(self, *_):
         log.info("shutting down - returning fans to automatic control")
         self.running = False
+        # Held until exit so no client can set the fans again after this.
+        # Settings are saved when they change, so there is nothing to save
+        # here - doing so would overwrite edits made to the file by hand.
+        self.lock.acquire(timeout=3)
         try:
             if self.hw.available:
                 self.hw.set_fan_speed(0, 0)
-            self.config.save()
         except Exception:
             log.exception("error during shutdown")
         if self.server_sock:
@@ -704,7 +929,6 @@ class FrostByteDaemon:
         server.start()
         log.info("FrostByte daemon %s started (mode=%s)",
                  FROSTBYTE_VERSION, self.mode)
-        self.apply_mode()
         while self.running:
             try:
                 self.tick()

@@ -47,6 +47,12 @@ def cmd_status(_args):
           f"Power: {'AC' if s['ac_online'] else 'Battery' if s['ac_online'] is False else '?'}")
     if s["safety_override"]:
         print("!! SAFETY OVERRIDE ACTIVE (temperature critical, fans forced 100%)")
+    if s.get("fan_error"):
+        print("!! the driver is refusing fan changes - the daemon keeps retrying")
+    for which in s.get("sensors_lost", ()):
+        print(f"!! no {which.upper()} temperature - firmware controls that fan")
+    if s.get("gpu_asleep"):
+        print("GPU is powered down")
     cpu, gpu = s["fan_setting"]
     print(f"CPU fan: {fmt_temp(s['cpu_temp'])} C  {fmt_rpm(s['cpu_rpm'])} RPM"
           f"  set: {'AUTO' if cpu == 0 else cpu}")
@@ -56,14 +62,25 @@ def cmd_status(_args):
         print(f"Battery limiter (80%): {'ON' if s['battery_limiter'] else 'OFF'}")
 
 
+def warn_if_held(reply):
+    if reply.get("safety_override"):
+        print("!! safety override is active: fans stay at 100% until it cools")
+    elif not reply.get("applied", True):
+        print("!! the driver didn't accept this yet - the daemon keeps retrying")
+    if not reply.get("saved", True):
+        print("!! couldn't save the config: this won't survive a restart")
+
+
 def cmd_fans(args):
-    fb.request({"cmd": "set_fans", "cpu": args.cpu, "gpu": args.gpu})
+    reply = fb.request({"cmd": "set_fans", "cpu": args.cpu, "gpu": args.gpu})
     print(f"Manual mode: CPU fan {args.cpu}%, GPU fan {args.gpu}%")
+    warn_if_held(reply)
 
 
 def cmd_mode(mode):
-    fb.request({"cmd": "set_mode", "mode": mode})
+    reply = fb.request({"cmd": "set_mode", "mode": mode})
     print(f"Mode set to {mode}")
+    warn_if_held(reply)
 
 
 def cmd_profile(args):
@@ -99,8 +116,12 @@ def cmd_curves(_args):
 def cmd_set_curve(args):
     points = []
     for pair in args.points.split(","):
-        t, p = pair.strip().split(":")
-        points.append([int(t), int(p)])
+        try:
+            t, p = pair.strip().split(":")
+            points.append([int(t), int(p)])
+        except ValueError:
+            raise fb.DaemonError(
+                f"{pair.strip()!r} is not TEMP:PCT, for example 60:45") from None
     fb.request({"cmd": "set_curve", "which": args.which, "points": points})
     print(f"{args.which.upper()} curve updated: "
           + ", ".join(f"{t}C->{p}%" for t, p in points))

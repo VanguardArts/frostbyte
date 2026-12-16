@@ -9,6 +9,15 @@ How each item was established:
 - **Reproduced**: triggered in a sandbox with fake hardware, or a throwaway DKMS tree.
 - **Code**: from reading; not triggered.
 
+## Status
+
+Fixed after this audit, with tests in `tests/test_daemon.py`: items 1-7 below, bad curves, the two races,
+the Predator crash cleanup, and the `set-curve` traceback. Item 8: the daemon now reads the GPU temperature from the
+driver and leaves a sleeping card alone; `nvidia-smi` is only a fallback. Whether the card then sleeps is not yet
+confirmed. AMD support (5) is untested on real hardware. The old GUI problems are fixed by the redesign.
+
+Still open: items 9 and 10, and everything else not named here. Line numbers refer to commit 7c2e7e3.
+
 ## Fix first
 
 | # | Problem | Where | Basis |

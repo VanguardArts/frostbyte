@@ -606,6 +606,7 @@ class Reading(QWidget):
         self.title, self.color_key = title, color_key
         self.temp = self.rpm = self.duty = self.limit = None
         self.mode = None
+        self.asleep = False
         self.setMinimumSize(300, 168)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Fixed)
@@ -640,7 +641,7 @@ class Reading(QWidget):
         p.setPen(QColor(T["muted"]))
         p.setFont(ui_font(13))
         if self.temp is None:
-            note = "No reading"
+            note = "Powered down" if self.asleep else "No reading"
         elif self.limit and self.temp >= self.limit:
             note = f"At the {self.limit}{DEG} safety limit"
         elif self.limit:
@@ -1125,6 +1126,7 @@ class Overview(Page):
         c, (cd, gd) = s["config"], s["fan_setting"]
         self.cpu.set_state(s["cpu_temp"], s["cpu_rpm"], cd, c["cpu_crit"])
         self.gpu.set_state(s["gpu_temp"], s["gpu_rpm"], gd, c["gpu_crit"])
+        self.gpu.asleep = s.get("gpu_asleep", False)
         self.history.limits = (c["cpu_crit"], c["gpu_crit"])
         self.history.push(s["cpu_temp"], s["gpu_temp"])
         self.profile.sync(s["profile_choices"], s["profile"])
@@ -1653,6 +1655,13 @@ class MainWindow(QMainWindow):
         if not s["driver_present"]:
             self._banner("The Acer fan driver isn't loaded, so fan control is "
                          "off. Run \"dkms status\" to check it.")
+        elif s.get("fan_error"):
+            self._banner("The driver is refusing fan changes. FrostByte keeps "
+                         "trying. Firmware cooling may still be working.")
+        elif s.get("sensors_lost"):
+            self._banner("Temperature reading lost. The firmware now controls "
+                         "the fan for it: " +
+                         ", ".join(s["sensors_lost"]).upper())
         elif s["safety_override"]:
             self._banner("Safety limit reached. Both fans stay at full speed "
                          "until the laptop cools down.")

@@ -10,7 +10,7 @@ Restart=on-failure
 RestartSec=3
 # The daemon must write to sysfs; it deliberately returns fans to
 # firmware control on exit.
-ExecStopPost=/bin/sh -c "printf '0,0' > /sys/devices/platform/acer-wmi/nitro_sense/fan_speed 2>/dev/null || true"
+ExecStopPost=/bin/sh -c "for f in /sys/devices/platform/acer-wmi/*_sense/fan_speed; do [ -e $$f ] && printf '0,0' > $$f; done; true"
 
 [Install]
 WantedBy=multi-user.target
