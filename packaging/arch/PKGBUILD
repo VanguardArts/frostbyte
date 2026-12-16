@@ -3,12 +3,12 @@
 # Build with:  ./packaging/build-pkg.sh  (wraps makepkg in an Arch container)
 
 pkgname=frostbyte
-pkgver=1.7.1
+pkgver=1.8.0
 pkgrel=1
 pkgdesc="NitroSense/PredatorSense-style fan & thermal control for Acer Nitro/Predator laptops"
 arch=('any')
 url="https://github.com/VanguardArts/frostbyte"
-license=('GPL-3.0-only')
+license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
 # linux-headers is needed at install time (DKMS builds the module). Users on
 # linux-lts / linux-zen should install the matching *-headers package instead.
 depends=('python-pyqt6' 'dkms' 'kmod' 'python' 'linux-headers')

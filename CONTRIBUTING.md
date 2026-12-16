@@ -18,7 +18,8 @@ No build step — it's Python + a DKMS kernel driver.
 - Driver: `driver/acer-wmi-linuwu/` is **vendored** — prefer fixing driver
   bugs upstream, then re-vendor.
 
-Run `make test` first (fake hardware, no root needed).
+Run `make test` first (fake hardware, no root needed); CI runs it on every
+push. After changing the GUI, `make shots` redraws the README screenshots.
 
 Test changes against the real daemon:
 `sudo systemctl restart frostbyte-daemon && frostctl status`.

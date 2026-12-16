@@ -1,7 +1,7 @@
 # ❄ FrostByte
 
 [![License: GPL v3+](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.7.0-brightgreen)](https://github.com/VanguardArts/frostbyte/releases)
+[![Release](https://img.shields.io/github/v/release/VanguardArts/frostbyte)](https://github.com/VanguardArts/frostbyte/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)](https://github.com/VanguardArts/frostbyte)
 [![Driver: DKMS](https://img.shields.io/badge/driver-DKMS-orange)](#how-it-works)
 
@@ -19,15 +19,19 @@ DKMS package that rebuilds itself on every kernel update.
 ## Features
 
 - 🌡 **Live monitoring** — CPU & GPU temperatures and real fan RPMs
-- 🎛 **NitroSense-style dashboard** — animated RPM gauges with lit tick
-  rings, angular cut-corner panels, and an auto-scaling temperature
-  history graph with min/max readouts
+- 🎛 **Dashboard** — temperatures, fan dials and a five-minute temperature
+  history with your safety limits marked
 - 🌀 **Four fan modes** — Auto (firmware), Manual (per-fan sliders),
   **MAX** (one click / `frostctl max`), and **Curve** (your own temp→speed maps)
 - 📉 **Editable fan curves** — independent CPU/GPU curves, applied by the daemon
-- ⚡ **Thermal profiles** — quiet / balanced / performance, with optional
-  per-power-source memory (AC vs battery)
-- 🔋 **Battery limiter** — cap charge at 80% to preserve battery health
+- ⚡ **Thermal profiles** — from low power to performance (Acer's Turbo),
+  remembered separately for charger and battery, including changes made with
+  the mode key or in your desktop's power menu
+- 🔋 **Battery care** — stop charging at 80%, and battery calibration
+- ⌨ **Keyboard colors** — eight effects on four-zone RGB keyboards, restored
+  at every start
+- 🔌 **Laptop settings** — USB charging while off, LCD overdrive, keyboard
+  light timeout, boot animation and sound (where the model supports them)
 - 🛟 **Safety override** — fans are forced to 100% only on *sustained*
   critical heat (~6s, thresholds configurable); brief turbo spikes are
   ignored, and fans return to firmware control if the daemon stops
@@ -37,7 +41,7 @@ DKMS package that rebuilds itself on every kernel update.
   shortcut binding needed)
 - 🎨 **Seven dark themes — one per rainbow color** — Nitro Red, Ember,
   Solar Yellow, Volt Green, Glacier, Abyss Indigo, Ultraviolet —
-  switchable live from the header swatches
+  switchable live in Settings
 - 🎮 **Dedicated GPU panel** — live RTX dGPU readout (temp, power, clock,
   utilization, VRAM), a list of which processes are actually using it,
   one-click **launch on the dGPU** (`frostbyte-gpu-run`)
@@ -65,7 +69,9 @@ DKMS package that rebuilds itself on every kernel update.
 The kernel driver exposes `/sys/devices/platform/acer-wmi/nitro_sense/`
 (`fan_speed`, `battery_limiter`, …) and fan RPM sensors under hwmon.
 Only the root daemon touches sysfs; the GUI and CLI are unprivileged
-clients of its socket API.
+clients of its socket API. Anyone on the laptop can read the status; changing
+something takes a user logged in at the laptop itself, or an administrator
+(`sudo`/`wheel` group, for example over SSH).
 
 ## Install
 
@@ -75,7 +81,7 @@ Prebuilt packages for the major distro families are attached to every
 | Distro family | Package | Install |
 |---|---|---|
 | Debian / Ubuntu / Kubuntu | `.deb` | `sudo apt install ./frostbyte_*_all.deb` |
-| Fedora / RHEL / Bazzite / Nobara | `.rpm` | `sudo dnf install ./frostbyte-*.rpm` |
+| Fedora / Nobara | `.rpm` | `sudo dnf install ./frostbyte-*.rpm` |
 | openSUSE | `.rpm` | `sudo zypper install ./frostbyte-*.rpm` |
 | Arch / EndeavourOS / Manjaro | `.pkg.tar.zst` | `sudo pacman -U ./frostbyte-*.pkg.tar.zst` |
 | NixOS / Nix | flake | `nix build github:VanguardArts/frostbyte` (user-space tooling; see note) |
@@ -92,6 +98,10 @@ produced by the correct toolchain.
 
 > **Requires Linux 6.14 or newer.** On an older kernel the packages install,
 > but warn that the fan driver can't be built and fan control won't work.
+> That rules out RHEL and its rebuilds with their stock kernels.
+>
+> **Image-based systems** (Bazzite, Fedora Silverblue and Kinoite) are not
+> supported: their read-only system image doesn't let DKMS install the driver.
 
 ### From source (any distro)
 
@@ -127,10 +137,29 @@ frostctl fans 60 70  # manual: CPU 60%, GPU 70%
 frostctl curve       # enable your custom curves
 frostctl curves                     # show them
 frostctl set-curve cpu "40:20,60:45,80:80,93:100"
-frostctl profile performance
-frostctl limiter on  # battery charge cap 80%
+frostctl profile balanced
+frostctl crit        # show the safety limits
+frostctl crit 93 85  # full speed above 93 C (CPU) or 85 C (GPU)
 frostctl watch       # live status line
+
+frostctl settings    # laptop settings and whether this model has them
+frostctl limiter on  # stop charging at 80%
+frostctl usb-charging 20            # until the battery is down to 20%
+frostctl lcd-overdrive on
+frostctl light-timeout on           # keyboard light off after 30 s
+frostctl boot-sound off
+frostctl calibrate start            # battery calibration, takes hours
+frostctl keyboard static ff0000 00ff00 0000ff ffffff
+frostctl keyboard wave --speed 3 --direction left
 ```
+
+Fan speeds below 20% barely turn the fans, so FrostByte hands the fan to the
+firmware instead.
+
+| | |
+|---|---|
+| ![Fan curves](docs/curves.png) | ![Graphics card](docs/graphics.png) |
+| ![Keyboard colors](docs/keyboard.png) | ![Settings](docs/settings.png) |
 
 ### The NitroSense key
 
@@ -151,7 +180,7 @@ Logs: `journalctl -u frostbyte-daemon -f` · Config: `/etc/frostbyte/frostbyte.c
 
 ```bash
 sudo apt purge frostbyte         # if installed from the .deb
-sudo dnf remove frostbyte        # if installed from the .rpm (Fedora/RHEL/Bazzite/Nobara)
+sudo dnf remove frostbyte        # if installed from the .rpm (Fedora/Nobara)
 sudo zypper remove frostbyte     # if installed from the .rpm (openSUSE)
 sudo pacman -R frostbyte         # if installed from the Arch package
 sudo ./uninstall.sh              # if installed from source
@@ -173,8 +202,10 @@ On dual-GPU Nitro models (Intel iGPU + RTX dGPU), FrostByte includes a
   utilization and VRAM usage (via `nvidia-smi`).
 - **Process list** — what's actually running on the dGPU, so you can see
   when a CUDA app (e.g. a local LLM) claims it.
-- **▶ Launch on RTX 3050** — run any app/game on the dGPU via PRIME render
-  offload. From a terminal: `frostbyte-gpu-run <command>`.
+- **Run an app on this card** — run any app/game on the dGPU via PRIME render
+  offload. From a terminal or a
+  game launcher: `frostbyte-gpu-run <command>`, which passes on the app's
+  output and exit code.
 
 ### Keeping the machine cool
 

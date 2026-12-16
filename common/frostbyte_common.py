@@ -23,7 +23,7 @@ import os
 import socket
 import sys
 
-FROSTBYTE_VERSION = "1.7.1"
+FROSTBYTE_VERSION = "1.8.0"
 
 SOCKET_PATH = "/run/frostbyte.sock"
 CONFIG_PATH = "/etc/frostbyte/frostbyte.conf"
@@ -36,6 +36,59 @@ MODE_MAX = "max"          # firmware turbo / maximum speed
 MODE_CURVE = "curve"      # daemon applies the user-defined curves
 
 ALL_MODES = (MODE_AUTO, MODE_MANUAL, MODE_MAX, MODE_CURVE)
+
+# Slower than this the fans barely turn, so FrostByte never asks for it:
+# anything below hands the fan to the firmware, like 0 does.
+MIN_FAN_PCT = 20
+
+# Laptop settings the driver may offer, and the values each one takes.
+DEVICE_SETTINGS = {
+    "battery_limiter": (0, 1),
+    "battery_calibration": (0, 1),
+    "usb_charging": (0, 10, 20, 30),    # stop below this battery %, 0 = off
+    "backlight_timeout": (0, 1),
+    "lcd_override": (0, 1),
+    "boot_animation_sound": (0, 1),
+}
+
+# Keyboard lighting effects, in the driver's numbering, and what each uses.
+KEYBOARD_EFFECTS = {
+    "static": ("zones",),
+    "breathing": ("color",),
+    "neon": ("speed",),
+    "wave": ("speed", "direction"),
+    "shifting": ("speed", "direction", "color"),
+    "zoom": ("speed", "color"),
+    "meteor": ("speed", "color"),
+    "twinkling": ("speed", "color"),
+}
+KEYBOARD_DIRECTIONS = ("left", "right")     # towards; driver values 1 and 2
+
+
+def check_lighting(effect, brightness=100, speed=5, direction="right",
+                   colors=("ffffff",)):
+    """Return validated keyboard lighting as a dict, or raise ValueError."""
+    if not isinstance(effect, str) or effect not in KEYBOARD_EFFECTS:
+        raise ValueError(f"unknown effect {effect!r}")
+    try:
+        brightness, speed = int(brightness), int(speed)
+    except (TypeError, ValueError):
+        raise ValueError("brightness and speed must be numbers") from None
+    if not 0 <= brightness <= 100:
+        raise ValueError("brightness must be 0-100")
+    if not 0 <= speed <= 9:
+        raise ValueError("speed must be 0-9")
+    if direction not in KEYBOARD_DIRECTIONS:
+        raise ValueError("direction must be left or right")
+    if not isinstance(colors, (list, tuple)) or len(colors) not in (1, 4):
+        raise ValueError("give one color, or four from left to right")
+    colors = [str(c).strip().lstrip("#").lower() for c in colors]
+    for c in colors:
+        if len(c) != 6 or set(c) - set("0123456789abcdef"):
+            raise ValueError(f"{c!r} is not a color like ff8800")
+    return {"effect": effect, "brightness": brightness, "speed": speed,
+            "direction": direction,
+            "colors": colors * 4 if len(colors) == 1 else colors}
 
 
 class DaemonError(Exception):

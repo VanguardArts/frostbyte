@@ -18,7 +18,24 @@ driver and leaves a sleeping card alone; `nvidia-smi` is only a fallback. Confir
 Fixed in 1.7.1, with tests in `tests/test_packaging.py`: items 9 and 10, deb upgrades re-enabling services,
 the `uninstall.sh` leftovers, the Performance default (now Balanced for new installs), and the missing kernel minimum.
 
-Still open: everything not named here. Line numbers refer to commit 7c2e7e3.
+Fixed in 1.8.0, with tests in `tests/`:
+- Speeds from 1 to 19% hand the fan to the firmware. Curves slow a fan down only after 3 degrees of cooling.
+- A profile chosen with the mode key or the desktop's power menu is remembered. "Profile follows power source"
+  applies at once. Changes within 20 s of starting, waking or (un)plugging count as automatic and aren't remembered.
+  A desktop that switches profile by itself later, for example on low battery, still looks like a choice.
+- Only root, users logged in at the laptop, and administrators can change settings. A program running as one of
+  those users still can, because that is who the GUI runs as.
+- `frostctl watch` survives a daemon restart; `frostbyte-gpu-run` passes on output and exit codes.
+- CI tests and builds every push, and only version tags reach the release step. There are GUI and CLI tests.
+- README: RHEL and image-based systems are listed as unsupported, `frostctl crit` is documented, new screenshots.
+- openSUSE package name, `build-rpm.sh` editing the spec, the Nix package, and the licence fields.
+- Everything in the last table below, in the daemon, `frostctl` and the GUI.
+
+Not yet confirmed on a real laptop: AMD temperatures (5), and changing the keyboard colours, battery calibration,
+USB charging, LCD overdrive and boot sound. Their current values read correctly on the AN517-54, but the driver's
+author reports that LCD overdrive didn't work on an AN515-57 and that calibration was never tried.
+
+Nothing else from this audit is open. Line numbers refer to commit 7c2e7e3.
 
 ## Fix first
 
@@ -86,7 +103,7 @@ matched `nvidia-smi` (71 C). Using them would also help 5. Check that `temp2` be
 
 ## Incomplete: the driver supports it, FrostByte doesn't
 
-| Feature | Daemon | CLI | Old GUI | Redesign |
+| Feature (as of 1.7.0) | Daemon | CLI | Old GUI | Redesign |
 |---|---|---|---|---|
 | Keyboard light timeout | yes | no | no | yes |
 | Low power and Balanced performance profiles | yes | yes | no | yes |

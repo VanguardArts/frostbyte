@@ -47,9 +47,9 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
-    QAbstractButton, QApplication, QButtonGroup, QFileDialog, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
-    QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget,
+    QAbstractButton, QApplication, QButtonGroup, QColorDialog, QFileDialog,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
@@ -79,7 +79,7 @@ DEFAULT_CURVES = {
 PROFILES = (
     ("low-power", "Low power"), ("quiet", "Quiet"), ("balanced", "Balanced"),
     ("balanced-performance", "Balanced performance"),
-    ("performance", "Performance"),
+    ("performance", "Performance (Turbo)"),
 )
 
 # --- Themes ------------------------------------------------------------------
@@ -117,6 +117,7 @@ def stylesheet():
 QWidget {{ color: {T['text']}; font-size: 14px; }}
 QMainWindow, QWidget#page, QScrollArea, QWidget#scrolled {{ background: {T['bg']}; border: 0; }}
 QWidget#side {{ background: {T['side']}; }}
+QDialog {{ background: {T['card']}; }}
 QFrame#card {{ background: {T['card']}; border-radius: 14px; }}
 QFrame#rule {{ background: {T['line']}; max-height: 1px; border: 0; }}
 QLabel {{ background: transparent; }}
@@ -147,6 +148,7 @@ QPushButton#seg:hover {{ color: {T['text']}; }}
 QPushButton#seg:focus {{ border-color: {T['faint']}; }}
 QPushButton#seg:checked {{ background: {T['cpu']}; color: {T['ink']}; font-weight: 600; }}
 QPushButton#seg:checked:focus {{ border-color: {T['text']}; }}
+QPushButton#seg:checked:disabled {{ background: {T['raised']}; color: {T['faint']}; }}
 QPushButton#seg[alt="true"]:checked {{ background: {T['gpu']}; }}
 QPushButton#step {{ padding: 0; font-size: 17px; }}
 QSlider {{ min-height: 26px; background: transparent; }}
@@ -246,12 +248,16 @@ class DemoBackend:
             "fan_setting": [0, 0], "mode": "auto", "safety_override": False,
             "profile": "balanced", "profile_choices": [k for k, _ in PROFILES],
             "ac_online": True, "battery_limiter": True, "backlight_timeout": True,
+            "battery_calibration": False, "usb_charging": 20,
+            "lcd_override": True, "boot_animation_sound": False,
+            "keyboard": True, "profile_manager": None,
             "config": {
                 "manual_cpu": 55, "manual_gpu": 45,
                 "cpu_curve": [list(p) for p in DEFAULT_CURVES["cpu"]],
                 "gpu_curve": [list(p) for p in DEFAULT_CURVES["gpu"]],
                 "profile_ac": "balanced", "profile_battery": "quiet",
-                "follow_power_source": True, "cpu_crit": 95, "gpu_crit": 88},
+                "follow_power_source": True, "cpu_crit": 95, "gpu_crit": 88,
+                "lighting": None},
         }
 
     def temps(self, t):
@@ -282,10 +288,10 @@ class DemoBackend:
             c[req["which"] + "_curve"] = req["points"]
         elif cmd == "set_crit":
             c.update(cpu_crit=req["cpu"], gpu_crit=req["gpu"])
-        elif cmd == "set_limiter":
-            s["battery_limiter"] = req["enabled"]
-        elif cmd == "set_backlight_timeout":
-            s["backlight_timeout"] = req["enabled"]
+        elif cmd == "set_device":
+            s[req["name"]] = req["value"]
+        elif cmd == "set_keyboard":
+            c["lighting"] = {k: v for k, v in req.items() if k != "cmd"}
         elif cmd == "set_follow_power":
             c["follow_power_source"] = req["enabled"]
         return {"ok": True}
@@ -582,7 +588,7 @@ class FanSlider(QWidget):
         self._show(0)
 
     def _show(self, v):
-        self.read.setText(f"{v}%" if v else "Firmware")
+        self.read.setText(f"{v}%" if v >= fb.MIN_FAN_PCT else "Firmware")
 
     def _changed(self, v):
         self._show(v)
@@ -985,7 +991,7 @@ class CurveCanvas(QWidget):
             at = self._pos(max(self.TMIN, min(self.TMAX, now)), pct)
             p.setPen(QPen(QColor(T["text"]), 1.5, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(at.x(), a.bottom()), at)
-            text = f"Now {now:.0f}{DEG}, {pct}%" if pct else \
+            text = f"Now {now:.0f}{DEG}, {pct}%" if pct >= fb.MIN_FAN_PCT else \
                 f"Now {now:.0f}{DEG}, firmware"
             p.setFont(ui_font(13, QFont.Weight.DemiBold))
             w = p.fontMetrics().horizontalAdvance(text) + 20
@@ -1167,8 +1173,8 @@ class Curves(Page):
         self.lay.addWidget(label(
             "Drag a point to move it. Double-click to add one, right-click to "
             "remove it. With the keyboard, use the arrow keys, Page Up and "
-            f"Page Down to change point, and Delete. At 0% the firmware takes "
-            "over that fan. In the shaded area the safety limit forces "
+            f"Page Down to change point, and Delete. Below {fb.MIN_FAN_PCT}% the "
+            "firmware controls that fan. In the shaded area the safety limit forces "
             "both fans to full speed.", "muted", wrap=True))
 
         row = QHBoxLayout()
@@ -1383,6 +1389,163 @@ class Graphics(Page):
         pass
 
 
+class Zone(QAbstractButton):
+    """A quarter of the keyboard, drawn in its color."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.color, self.level = "ffffff", 1.0
+        self.setAccessibleName(name)
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(T["text"]), 1.5) if self.hasFocus()
+                 else Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["bg"]))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10, 10)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["raised"]))
+        w, h = (self.width() - 20) / 4, (self.height() - 20) / 4
+        glow = alpha("#" + self.color, int(255 * self.level))
+        for row in range(4):
+            for col in range(4):
+                key = QRectF(10 + col * w + 3, 10 + row * h + 3, w - 6, h - 6)
+                p.setBrush(QColor(T["raised"]))
+                p.drawRoundedRect(key, 5, 5)
+                p.setBrush(glow if self.isEnabled() else
+                           alpha(T["faint"], 120))
+                p.drawRoundedRect(QRectF(key.center().x() - w * .18,
+                                         key.center().y() - 2, w * .36, 4),
+                                  2, 2)
+
+
+class Keyboard(Page):
+    def __init__(self, link):
+        super().__init__("Keyboard", link)
+        self.light = fb.check_lighting("static")
+        self.saved, self.dirty = None, False
+
+        box, lay = card(spacing=16)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.zones = []
+        for i, name in enumerate(("Left", "Middle left", "Middle right",
+                                  "Right")):
+            z = Zone(f"{name} zone color")
+            z.clicked.connect(lambda _c, n=i: self._choose(n))
+            self.zones.append(z)
+            row.addWidget(z)
+        lay.addLayout(row)
+        self.note = label("", "muted", wrap=True)
+        lay.addWidget(self.note)
+        self.lay.addWidget(box)
+
+        box, lay = card(spacing=14)
+        lay.addWidget(label("Effect", "h2"))
+        self.effect = Segmented([(k, k.capitalize())
+                                 for k in fb.KEYBOARD_EFFECTS])
+        self.effect.picked.connect(lambda k: self._set(effect=k))
+        lay.addWidget(self.effect)
+        self.sliders, self.rows = {}, {}
+        for key, text, top in (("brightness", "Brightness", 100),
+                               ("speed", "Speed", 9)):
+            s = QSlider(Qt.Orientation.Horizontal)
+            s.setRange(0, top)
+            s.setAccessibleName(text)
+            s.valueChanged.connect(lambda v, k=key: self._set(**{k: v}))
+            self.sliders[key] = s
+            self._row(lay, key, text, s)
+        self.direction = Segmented((("left", "To the left"),
+                                    ("right", "To the right")))
+        self.direction.picked.connect(lambda k: self._set(direction=k))
+        self._row(lay, "direction", "Direction", self.direction)
+        self.lay.addWidget(box)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.state = label("", "muted")
+        row.addWidget(self.state)
+        row.addStretch(1)
+        self.apply = QPushButton("Apply")
+        self.apply.setObjectName("primary")
+        self.apply.clicked.connect(self._apply)
+        row.addWidget(self.apply)
+        self.lay.addLayout(row)
+        self.lay.addStretch(1)
+        self._show()
+
+    def _row(self, lay, key, text, control):
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 0, 0, 0)
+        head = label(text)
+        head.setFixedWidth(100)
+        row.addWidget(head)
+        row.addWidget(control, 1)
+        self.rows[key] = w
+        lay.addWidget(w)
+
+    def _set(self, **changes):
+        self.light = dict(self.light, **changes)
+        self.dirty = True
+        self._show()
+
+    def _choose(self, i):
+        old = self.light["colors"]
+        new = QColorDialog.getColor(QColor("#" + old[i]), self,
+                                    "Keyboard color")
+        if new.isValid():
+            colors = [new.name()[1:]] * 4
+            if self.light["effect"] == "static":
+                colors = old[:i] + colors[:1] + old[i + 1:]
+            self._set(colors=colors)
+
+    def _show(self):
+        light, uses = self.light, fb.KEYBOARD_EFFECTS[self.light["effect"]]
+        self.effect.set_value(light["effect"])
+        self.direction.set_value(light["direction"])
+        for key, s in self.sliders.items():
+            s.blockSignals(True)
+            s.setValue(light[key])
+            s.blockSignals(False)
+        for key in ("speed", "direction"):
+            self.rows[key].setEnabled(key in uses)
+        static, colored = "zones" in uses, "color" in uses
+        for z, c in zip(self.zones, light["colors"]):
+            z.color = c if static else light["colors"][0]
+            z.level = light["brightness"] / 100
+            z.setEnabled(static or colored)
+            z.update()
+        self.note.setText(
+            "Click a zone to choose its color." if static else
+            "This effect uses one color. Click the keyboard to choose it."
+            if colored else "This effect uses its own colors.")
+        self.apply.setEnabled(self.dirty or self.saved is None)
+        self.state.setText("" if self.saved or self.dirty else
+                           "FrostByte hasn't changed this keyboard's lighting.")
+
+    def _apply(self):
+        self.link.send(cmd="set_keyboard", **self.light)
+        self.saved, self.dirty = self.light, False
+        self._show()
+
+    def sync(self, s):
+        remote = s["config"].get("lighting")
+        if not self.dirty and remote != self.saved:
+            self.saved = remote
+            if remote:
+                self.light = remote
+            self._show()
+
+    def lost(self):
+        pass
+
+
 class Settings(Page):
     themed = pyqtSignal(str)
 
@@ -1402,23 +1565,41 @@ class Settings(Page):
         area.setWidget(inner)
         self.lay.addWidget(area, 1)
 
-        self.limiter = Switch("Stop charging at 80%")
-        self.limiter.clicked.connect(
-            lambda on: link.send(cmd="set_limiter", enabled=on))
+        def row(text, note, name):
+            w = Switch(text)
+            w.clicked.connect(lambda on: link.send(
+                cmd="set_device", name=name, value=int(on)))
+            self.switches[name] = w
+            return text, note, w
+
+        self.switches = {}
         self.follow = Switch("Switch thermal profile with the charger")
         self.follow.clicked.connect(
             lambda on: link.send(cmd="set_follow_power", enabled=on))
         self.follow_note = label("", "muted", wrap=True)
-        self.light = Switch("Turn off the keyboard light when idle")
-        self.light.clicked.connect(
-            lambda on: link.send(cmd="set_backlight_timeout", enabled=on))
+        self.usb = Segmented((("0", "Off"), ("10", "10%"), ("20", "20%"),
+                              ("30", "30%")))
+        self.usb.picked.connect(lambda k: link.send(
+            cmd="set_device", name="usb_charging", value=int(k)))
+        self.calibrating = False
+        self.calibrate_note = label("", "muted", wrap=True)
+        self.calibrate = QPushButton("Start")
+        self.calibrate.clicked.connect(self._calibrate)
         self._section("Power", [
-            ("Stop charging at 80%", "Slows battery wear on a laptop that "
-             "stays plugged in.", self.limiter),
+            row("Stop charging at 80%", "Slows battery wear on a laptop that "
+                "stays plugged in.", "battery_limiter"),
             ("Switch thermal profile with the charger", self.follow_note,
              self.follow),
-            ("Turn off the keyboard light when idle",
-             "After 30 seconds without typing.", self.light)])
+            ("Charge USB devices while the laptop is off",
+             "Stops when the battery drops to this level.", self.usb),
+            ("Calibrate the battery", self.calibrate_note, self.calibrate)])
+        self._section("Laptop", [
+            row("Turn off the keyboard light when idle",
+                "After 30 seconds without typing.", "backlight_timeout"),
+            row("Faster screen response", "LCD overdrive: less blur in motion, "
+                "sometimes with faint halos.", "lcd_override"),
+            row("Boot animation and sound", "Acer's logo and sound when the "
+                "laptop starts.", "boot_animation_sound")])
 
         self.cpu_crit = Stepper("processor safety limit", 85, 105)
         self.gpu_crit = Stepper("graphics safety limit", 75, 100)
@@ -1466,6 +1647,16 @@ class Settings(Page):
             lay.addLayout(row)
         self.body.addWidget(box)
 
+    def _calibrate(self):
+        if not self.calibrating and QMessageBox.question(
+                self, "Calibrate the battery",
+                "This charges the battery to 100%, drains it to 0% and charges "
+                "it again. It takes hours.\n\nKeep the charger plugged in the "
+                "whole time. Start now?") != QMessageBox.StandardButton.Yes:
+            return
+        self.link.send(cmd="set_device", name="battery_calibration",
+                       value=int(not self.calibrating))
+
     def show_theme(self, key):
         self.theme_note.setText(THEMES[key][0])
         for k, b in self.swatches.items():
@@ -1473,18 +1664,29 @@ class Settings(Page):
 
     def sync(self, s):
         c, names = s["config"], dict(PROFILES)
-        for sw, value in ((self.limiter, s.get("battery_limiter")),
-                          (self.light, s.get("backlight_timeout"))):
-            sw.setEnabled(value is not None)
-            sw.setToolTip("" if value is not None
-                          else "Not supported on this laptop")
-            sw.setChecked(bool(value))
+        controls = {**self.switches, "usb_charging": self.usb,
+                    "battery_calibration": self.calibrate}
+        for name, w in controls.items():
+            known = s.get(name) is not None
+            w.setEnabled(known)
+            w.setToolTip("" if known else "Not supported on this laptop")
+        for name, w in self.switches.items():
+            w.setChecked(bool(s.get(name)))
+        self.usb.set_value(str(s.get("usb_charging")))
+        self.calibrating = bool(s.get("battery_calibration"))
+        self.calibrate.setText("Stop" if self.calibrating else "Start")
+        self.calibrate_note.setText(
+            "Running. Keep the charger plugged in until it finishes."
+            if self.calibrating else
+            "Corrects a wrong battery percentage. Takes hours.")
         self.follow.setChecked(bool(c["follow_power_source"]))
         ac, bat = (names.get(c[k], c[k])
                    for k in ("profile_ac", "profile_battery"))
         self.follow_note.setText(
             f"Plugged in: {ac}. On battery: {bat}. Choosing a profile on the "
-            "Overview page sets it for the current power source.")
+            "Overview page sets it for the current power source." +
+            (" So does your desktop's power menu."
+             if s.get("profile_manager") else ""))
         self.cpu_crit.sync(c["cpu_crit"])
         self.gpu_crit.sync(c["gpu_crit"])
         self.about.setText(f"FrostByte {fb.FROSTBYTE_VERSION}, service "
@@ -1571,11 +1773,14 @@ class MainWindow(QMainWindow):
         self.overview = Overview(self.link)
         self.curves = Curves(self.link)
         self.graphics = Graphics(self.link)
+        self.keyboard = Keyboard(self.link)
         self.settings = Settings(self.link)
-        self.pages = (self.overview, self.curves, self.graphics, self.settings)
+        self.pages = (self.overview, self.curves, self.graphics, self.keyboard,
+                      self.settings)
         self.nav = QButtonGroup(self)
         for i, (text, page) in enumerate(zip(
-                ("Overview", "Fan curves", "Graphics card", "Settings"),
+                ("Overview", "Fan curves", "Graphics card", "Keyboard",
+                 "Settings"),
                 self.pages)):
             self.stack.addWidget(page)
             b = QPushButton(text)
@@ -1653,6 +1858,8 @@ class MainWindow(QMainWindow):
         self.stack.setEnabled(True)
         for page in self.pages:
             page.sync(s)
+        self.nav.button(self.pages.index(self.keyboard)).setVisible(
+            bool(s.get("keyboard")))
         if not s["driver_present"]:
             self._banner("The Acer fan driver isn't loaded, so fan control is "
                          "off. Run \"dkms status\" to check it.")

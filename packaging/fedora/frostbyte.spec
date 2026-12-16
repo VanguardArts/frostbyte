@@ -1,4 +1,4 @@
-# FrostByte — RPM spec for Fedora / RHEL / openSUSE (rpmbuild).
+# FrostByte — RPM spec for Fedora / openSUSE (rpmbuild).
 # Build with:  ./packaging/build-rpm.sh   (wraps rpmbuild in a Fedora container)
 #
 # Version is kept in sync with common/frostbyte_common.py by build-rpm.sh.
@@ -6,11 +6,11 @@
 %global drv_ver  7.3.0.1
 
 Name:           frostbyte
-Version: 1.7.1
+Version: 1.8.0
 Release:        1%{?dist}
 Summary:        NitroSense/PredatorSense-style fan & thermal control for Acer laptops
 
-License:        GPL-3.0-only
+License:        GPL-3.0-or-later AND GPL-2.0-or-later
 URL:            https://github.com/VanguardArts/frostbyte
 Source0:        %{name}-%{version}.tar.gz
 
@@ -19,9 +19,11 @@ BuildArch:      noarch
 Requires:       dkms
 Requires:       kmod
 Requires:       python3
-Requires:       python3-pyqt6
+# Fedora and openSUSE spell it differently.
+Requires:       (python3-pyqt6 or python3-PyQt6)
 # DKMS needs kernel headers to build the module on install/kernel updates.
 Requires:       kernel-devel
+Requires:       (kernel-default-devel if kernel-default)
 
 %description
 FrostByte is an open-source replacement for Acer's NitroSense utility on
@@ -144,6 +146,10 @@ fi
 /usr/src/%{drv_name}-%{drv_ver}
 
 %changelog
+* Wed Dec 16 2026 FrostByte Contributors <VanguardArts@users.noreply.github.com> - 1.8.0-1
+- Keyboard colors, USB charging, LCD overdrive, boot sound, calibration.
+- Only users at the laptop and administrators can change settings.
+
 * Wed Dec 16 2026 FrostByte Contributors <VanguardArts@users.noreply.github.com> - 1.7.1-1
 - Remove the DKMS driver on uninstall; report driver build failures.
 

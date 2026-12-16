@@ -33,9 +33,9 @@ build_inside() {
             dnf install -y --refresh rpm-build dkms kmod python3 python3-pyqt6 >/dev/null
             mkdir -p /root/rpmbuild/SOURCES
             cp '"dist/frostbyte-$VER.tar.gz"' /root/rpmbuild/SOURCES/
-            # pin the spec Version to the project version
-            sed -i "s/^Version:.*/Version: '"$VER"'/" packaging/fedora/frostbyte.spec
-            rpmbuild -ba --define "_topdir /root/rpmbuild" packaging/fedora/frostbyte.spec
+            # pin the Version in a copy, so the checkout stays untouched
+            sed "s/^Version:.*/Version: '"$VER"'/" packaging/fedora/frostbyte.spec > /root/frostbyte.spec
+            rpmbuild -ba --define "_topdir /root/rpmbuild" /root/frostbyte.spec
             mkdir -p dist
             cp /root/rpmbuild/RPMS/noarch/*.rpm dist/
         '

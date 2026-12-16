@@ -26,7 +26,7 @@ die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- dependencies
 # Detects the distro's package manager so the installer works on Debian/Ubuntu,
-# Fedora/RHEL, Arch, and openSUSE (all systemd-based). Package names for the
+# Fedora, Arch, and openSUSE (all systemd-based). Package names for the
 # same dependency differ (python3-pyqt6 vs python-pyqt6, etc.).
 say "Checking dependencies"
 
@@ -44,6 +44,7 @@ command -v make    >/dev/null 2>&1 || need_install+=("make")
 command -v python3 >/dev/null 2>&1 || need_install+=("python3")
 if ! python3 -c 'import PyQt6' 2>/dev/null; then
     if [[ "$PM" == "pacman" ]]; then need_install+=("python-pyqt6")
+    elif [[ "$PM" == "zypper" ]]; then need_install+=("python3-PyQt6")
     else need_install+=("python3-pyqt6"); fi
 fi
 
@@ -72,7 +73,7 @@ if ((${#need_install[@]})) || [[ $headers_missing -eq 1 ]]; then
             ;;
         zypper)
             ((${#need_install[@]})) && zypper --non-interactive install "${need_install[@]}"
-            [[ $headers_missing -eq 1 ]] && zypper --non-interactive install kernel-devel
+            [[ $headers_missing -eq 1 ]] && zypper --non-interactive install kernel-devel kernel-default-devel
             ;;
         *)
             die "no supported package manager found (need apt/dnf/pacman/zypper)"

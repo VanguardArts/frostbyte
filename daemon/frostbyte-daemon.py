@@ -30,13 +30,16 @@ Protocol: one JSON object per line, request -> response.
 
 import configparser
 import glob
+import grp
 import json
 import logging
 import logging.handlers
 import os
+import pwd
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,7 +49,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from frostbyte_common import (  # noqa: E402
     FROSTBYTE_VERSION, SOCKET_PATH, CONFIG_PATH, LOG_PATH,
-    MODE_AUTO, MODE_MANUAL, MODE_MAX, MODE_CURVE, ALL_MODES,
+    MODE_AUTO, MODE_MANUAL, MODE_MAX, MODE_CURVE, ALL_MODES, MIN_FAN_PCT,
+    DEVICE_SETTINGS, KEYBOARD_EFFECTS, KEYBOARD_DIRECTIONS, check_lighting,
 )
 
 # ---------------------------------------------------------------------------
@@ -61,6 +65,7 @@ HWMON_ROOT_CANDIDATES = (
     "/sys/devices/platform/acer-wmi/hwmon",
     "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/hwmon",
 )
+KEYBOARD_PATH = "/sys/devices/platform/acer-wmi/four_zoned_kb"
 PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
 PLATFORM_PROFILE_CHOICES = "/sys/firmware/acpi/platform_profile_choices"
 
@@ -72,10 +77,21 @@ CRIT_SUSTAIN_TICKS = 3   # consecutive polls above crit before fans go 100%
 CRIT_COOL_TICKS = 5      # consecutive cool polls before the override ends
 SENSOR_LOST_TICKS = 3    # polls without a reading before a sensor counts as lost
 REASSERT_TICKS = 15      # rewrite manual/curve/max settings this often (~30 s)
+CURVE_FALL_HYST = 3      # cool this much before a curve slows the fan again
+SETTLE_SECONDS = 20      # after start, resume or (un)plugging, profile changes
+                         # by others are automatic, not the user's choice
+DEVICE_CACHE_SECONDS = 10   # each read of a laptop setting is a firmware call
 CPU_SENSORS = ("coretemp", "k10temp", "zenpower")   # Intel, AMD, AMD (3rd party)
 
 DEFAULT_CPU_CURVE = [(40, 20), (55, 30), (65, 45), (75, 65), (85, 85), (93, 100)]
 DEFAULT_GPU_CURVE = [(40, 20), (55, 35), (65, 55), (75, 75), (85, 100)]
+
+# Who may change settings: root, whoever is logged in at the laptop itself,
+# and administrators (for frostctl over SSH). Anyone may read the status.
+ADMIN_GROUPS = ("sudo", "wheel", "admin")
+READ_ONLY_COMMANDS = ("ping", "get_status")
+LOGIND_USERS = "/run/systemd/users"
+PROFILE_MANAGERS = ("power-profiles-daemon", "tuned-ppd")
 
 log = logging.getLogger("frostbyte")
 
@@ -132,11 +148,16 @@ class Hardware:
         return self.sense_path is not None
 
     def refresh(self):
-        """Re-detect if the driver was unloaded or reloaded underneath us."""
+        """Re-detect if the driver was unloaded or reloaded underneath us.
+
+        Returns True if it was.
+        """
         if ((self.sense_path and not os.path.isdir(self.sense_path)) or
                 (self.hwmon_dir and not os.path.isdir(self.hwmon_dir))):
             log.warning("driver interface changed, detecting it again")
             self.detect()
+            return True
+        return False
 
     # -- low level helpers -------------------------------------------------
 
@@ -289,12 +310,45 @@ class Hardware:
 
     # -- misc sense attributes -------------------------------------------------
 
-    def get_bool_attr(self, attr):
-        raw = self._sense_read(attr)
-        return None if raw is None else raw == "1"
+    def get_setting(self, attr):
+        """Value of one of DEVICE_SETTINGS, or None if it can't be read."""
+        if attr not in self.features:
+            return None
+        try:
+            return int(self._sense_read(attr))
+        except (TypeError, ValueError):
+            return None
 
-    def set_bool_attr(self, attr, enabled: bool) -> bool:
-        return self._sense_write(attr, "1" if enabled else "0")
+    def set_setting(self, attr, value: int) -> bool:
+        return self._sense_write(attr, value)
+
+    @staticmethod
+    def has_keyboard() -> bool:
+        return os.path.isdir(KEYBOARD_PATH)
+
+    def set_keyboard(self, lighting) -> bool:
+        """Apply a dict from check_lighting()."""
+        effect, uses = lighting["effect"], KEYBOARD_EFFECTS[lighting["effect"]]
+        if "zones" in uses:
+            name, parts = "per_zone_mode", [*lighting["colors"],
+                                            lighting["brightness"]]
+        else:
+            rgb = bytes.fromhex(lighting["colors"][0])
+            name, parts = "four_zone_mode", [
+                list(KEYBOARD_EFFECTS).index(effect), lighting["speed"],
+                lighting["brightness"],
+                KEYBOARD_DIRECTIONS.index(lighting["direction"]) + 1
+                if "direction" in uses else 0, *rgb]
+        return self._write_file(os.path.join(KEYBOARD_PATH, name),
+                                ",".join(map(str, parts)))
+
+    @staticmethod
+    def profile_manager():
+        """Name of a running service that also sets the profile, or None."""
+        for name in PROFILE_MANAGERS:
+            if os.path.isdir(f"/sys/fs/cgroup/system.slice/{name}.service"):
+                return name
+        return None
 
     # -- power source ----------------------------------------------------------
 
@@ -386,6 +440,20 @@ def _curve_text(points):
     return ",".join(f"{t}:{p}" for t, p in points)
 
 
+def _lighting(raw):
+    if not raw.strip():
+        return None
+    effect, brightness, speed, direction, *colors = (
+        x.strip() for x in raw.split(","))
+    return check_lighting(effect, brightness, speed, direction, colors)
+
+
+def _lighting_text(light):
+    return "" if light is None else ", ".join(
+        [light["effect"], str(light["brightness"]), str(light["speed"]),
+         light["direction"], *light["colors"]])
+
+
 class Config:
     """Settings in CONFIG_PATH, which the user may also edit by hand.
 
@@ -408,6 +476,7 @@ class Config:
          lambda v: "true" if v else "false"),
         ("safety", "cpu_crit", "cpu_crit", _int_between(85, 105), str),
         ("safety", "gpu_crit", "gpu_crit", _int_between(75, 100), str),
+        ("keyboard", "lighting", "lighting", _lighting, _lighting_text),
     )
 
     def __init__(self):
@@ -421,6 +490,7 @@ class Config:
         self.follow_power_source = True
         self.cpu_crit = CPU_TEMP_CRIT
         self.gpu_crit = GPU_TEMP_CRIT
+        self.lighting = None            # None: leave the keyboard alone
         self._stored = self._values()
 
     def _values(self):
@@ -529,6 +599,30 @@ class Config:
 # Daemon
 # ---------------------------------------------------------------------------
 
+def may_control(uid):
+    """True if this user may change settings (see ADMIN_GROUPS)."""
+    if uid == 0:
+        return True
+    try:        # logind keeps the seats a user is logged in at here
+        with open(os.path.join(LOGIND_USERS, str(uid)), encoding="utf-8") as fh:
+            if re.search(r"^SEATS=\S", fh.read(), re.M):
+                return True
+    except OSError:
+        pass
+    try:
+        user = pwd.getpwuid(uid)
+        groups = os.getgrouplist(user.pw_name, user.pw_gid)
+    except (KeyError, OSError):
+        return False
+    for name in ADMIN_GROUPS:
+        try:
+            if grp.getgrnam(name).gr_gid in groups:
+                return True
+        except KeyError:
+            pass
+    return False
+
+
 class FrostByteDaemon:
     def __init__(self):
         self.hw = Hardware()
@@ -549,7 +643,13 @@ class FrostByteDaemon:
         self.fan_error = False          # the last fan write failed
         self._since_write = 0           # polls since the last fan write
         self._sleep_offset = self._suspended_seconds()
+        self._curve_temps = {}          # temperature each fan's curve acts on
         self.last_ac = None             # last observed AC state
+        self._profile = None            # last profile seen or set
+        self._settle_until = 0.0        # see SETTLE_SECONDS
+        self._lighting_due = True       # firmware forgets it; write it again
+        self._device = dict.fromkeys(DEVICE_SETTINGS)   # cached values
+        self._device_read = None        # when, or None if out of date
         self.server_sock = None
         self._retry_counter = 0
 
@@ -569,7 +669,10 @@ class FrostByteDaemon:
         self._since_write = 0
         if self.hw.set_fan_speed(cpu, gpu, quiet=self.fan_error):
             if want != self.last_applied:
-                log.info("fan_speed set to %d,%d", cpu, gpu)
+                # Curves follow the temperature; don't fill the log with it.
+                routine = self.mode == MODE_CURVE and not self.safety_override
+                log.log(logging.DEBUG if routine else logging.INFO,
+                        "fan_speed set to %d,%d", cpu, gpu)
             self.last_applied, self.fan_error = want, False
             return True
         self.last_applied, self.fan_error = None, True
@@ -586,15 +689,26 @@ class FrostByteDaemon:
         if self._sensor_lost(which):
             return 0
         if self.mode == MODE_MANUAL:
-            return getattr(self.config, f"manual_{which}")
+            return self._usable(getattr(self.config, f"manual_{which}"))
         curve = getattr(self.config, f"{which}_curve")
-        if self.temps[which] is not None:
-            return int(evaluate_curve(curve, self.temps[which]))
+        temp = self.temps[which]
+        if temp is not None:
+            # Speed up at once, but slow down only after real cooling, so a
+            # reading that wobbles by a degree doesn't move the fan.
+            acting = self._curve_temps.get(which)
+            if acting is None or not acting - CURVE_FALL_HYST < temp <= acting:
+                self._curve_temps[which] = acting = temp
+            return self._usable(evaluate_curve(curve, acting))
         if which == "gpu" and self.gpu_asleep:
-            return min(curve)[1]
+            self._curve_temps.pop(which, None)
+            return self._usable(min(curve)[1])
         if which in self._seen and self.last_applied:   # brief gap: hold
             return self.last_applied[0 if which == "cpu" else 1]
         return 0
+
+    @staticmethod
+    def _usable(pct):
+        return pct if pct >= MIN_FAN_PCT else 0
 
     def apply_mode(self, force=False):
         """Push the setting for the current mode to the hardware."""
@@ -608,17 +722,23 @@ class FrostByteDaemon:
             want = (self._fan_target("cpu"), self._fan_target("gpu"))
         return self._apply_fans(*want, force=force)
 
+    def _resumed(self):
+        """True once after each suspend."""
+        asleep = self._suspended_seconds()
+        if asleep - self._sleep_offset <= 1:
+            return False
+        self._sleep_offset = asleep
+        log.info("resumed from suspend, applying the fan setting again")
+        self._settle()
+        self._lighting_due = True
+        return True
+
     def _setting_in_doubt(self):
         """True if the fans may no longer have the setting we last wrote.
 
         The driver can't read it back from the firmware on every model, so
         besides checking what can be seen, rewrite it now and then.
         """
-        asleep = self._suspended_seconds()
-        if asleep - self._sleep_offset > 1:
-            self._sleep_offset = asleep
-            log.info("resumed from suspend, applying the fan setting again")
-            return True
         if self.safety_override:
             return True
         if self.last_applied and self.hw.get_fan_speed() != self.last_applied:
@@ -684,7 +804,7 @@ class FrostByteDaemon:
             log.info("temperatures back to safe levels, releasing override")
 
     def tick(self):
-        self.hw.refresh()
+        reloaded = self.hw.refresh()
         temps, asleep = self._read_sensors()    # may be slow: not under lock
         with self.lock:
             self._note_sensors(temps, asleep)
@@ -697,26 +817,111 @@ class FrostByteDaemon:
                 self.last_applied = None
                 if not self.hw.detect():
                     return
+                reloaded = True
+            if reloaded:
+                self._lighting_due = True
+                self._device_read = None
+                self._settle()
             self._since_write += 1
-            self.apply_mode(force=self._setting_in_doubt())
+            resumed = self._resumed()
+            self.apply_mode(force=resumed or self._setting_in_doubt())
             self._follow_power()
+            self._restore_lighting()
+
+    def _restore_lighting(self):
+        if self._lighting_due:
+            self._lighting_due = False
+            if self.config.lighting and self.hw.has_keyboard():
+                self.hw.set_keyboard(self.config.lighting)
+
+    # -- thermal profile ----------------------------------------------------------
+
+    def _settle(self, seconds=SETTLE_SECONDS):
+        self._settle_until = max(self._settle_until,
+                                 time.monotonic() + seconds)
 
     def _follow_power(self):
-        """AC/battery profile memory."""
+        """Apply the profile remembered for the power source, and remember
+        one chosen elsewhere: the mode key, the desktop's power menu."""
         ac = self.hw.ac_online()
         if ac is not None and ac != self.last_ac:
             self.last_ac = ac
-            if self.config.follow_power_source:
-                want = (self.config.profile_ac if ac
-                        else self.config.profile_battery)
-                if want and want in self.hw.profile_choices():
-                    self.hw.set_profile(want)
+            self._settle()
+            if not ac:
+                self._stop_calibration()
+            self._apply_profile()
+            return
+        now = self.hw.get_profile()
+        if now is None or now == self._profile:
+            return
+        chosen = self._profile is not None and \
+            time.monotonic() >= self._settle_until
+        self._profile = now
+        if chosen and now in self.hw.profile_choices():
+            log.info("profile changed to %s outside FrostByte", now)
+            self._remember_profile(now)
+
+    def _apply_profile(self):
+        if self.config.follow_power_source and self.last_ac is not None:
+            want = (self.config.profile_ac if self.last_ac
+                    else self.config.profile_battery)
+            if want and want in self.hw.profile_choices():
+                self.hw.set_profile(want)
+        self._profile = self.hw.get_profile()
+
+    def _remember_profile(self, profile):
+        ac = self.hw.ac_online()
+        if ac is True:
+            self.config.profile_ac = profile
+        elif ac is False:
+            self.config.profile_battery = profile
+        self.config.save()
+
+    # -- laptop settings ------------------------------------------------------------
+
+    def _stop_calibration(self):
+        """Calibration drains the battery, so it must not run without AC."""
+        if self.hw.get_setting("battery_calibration"):
+            log.warning("charger unplugged, stopping battery calibration")
+            self.hw.set_setting("battery_calibration", 0)
+            self._device_read = None
+
+    def _device_settings(self):
+        now = time.monotonic()
+        if self._device_read is None or \
+                now - self._device_read > DEVICE_CACHE_SECONDS:
+            # Marked first: a change made while reading must not be hidden.
+            self._device_read = now
+            self._device = {name: self.hw.get_setting(name)
+                            for name in DEVICE_SETTINGS}
+        return self._device
+
+    def _set_device(self, name, value):
+        if name not in DEVICE_SETTINGS:
+            return {"ok": False, "error": f"unknown setting {name!r}"}
+        if name not in self.hw.features:
+            return {"ok": False, "error": f"{name} unsupported"}
+        if value not in DEVICE_SETTINGS[name]:
+            return {"ok": False, "error": f"bad value for {name}: {value!r}"}
+        if name == "battery_calibration" and value and \
+                self.hw.ac_online() is not True:
+            return {"ok": False,
+                    "error": "plug in the charger before calibrating"}
+        ok = self.hw.set_setting(name, int(value))
+        self._device_read = None
+        return {"ok": True} if ok else \
+            {"ok": False, "error": f"the driver refused to change {name}"}
 
     # -- status ------------------------------------------------------------------
 
     def status(self):
         cpu_rpm, gpu_rpm = self.hw.fan_rpms()
         setting = self.hw.get_fan_speed() or [None, None]
+        device = self._device_settings()
+
+        def flag(name):
+            return None if device[name] is None else bool(device[name])
+
         return {
             "daemon_version": FROSTBYTE_VERSION,
             "driver_present": self.hw.available,
@@ -737,10 +942,11 @@ class FrostByteDaemon:
             "profile": self.hw.get_profile(),
             "profile_choices": self.hw.profile_choices(),
             "ac_online": self.hw.ac_online(),
-            "battery_limiter": (self.hw.get_bool_attr("battery_limiter")
-                                if "battery_limiter" in self.hw.features else None),
-            "backlight_timeout": (self.hw.get_bool_attr("backlight_timeout")
-                                  if "backlight_timeout" in self.hw.features else None),
+            "profile_manager": self.hw.profile_manager(),
+            "usb_charging": device["usb_charging"],
+            **{name: flag(name) for name in DEVICE_SETTINGS
+               if name != "usb_charging"},
+            "keyboard": self.hw.has_keyboard(),
             "config": {
                 "manual_cpu": self.config.manual_cpu,
                 "manual_gpu": self.config.manual_gpu,
@@ -751,6 +957,7 @@ class FrostByteDaemon:
                 "follow_power_source": self.config.follow_power_source,
                 "cpu_crit": self.config.cpu_crit,
                 "gpu_crit": self.config.gpu_crit,
+                "lighting": self.config.lighting,
             },
         }
 
@@ -763,10 +970,14 @@ class FrostByteDaemon:
                 "safety_override": self.safety_override,
                 "saved": self.config.save()}
 
-    def dispatch(self, req):
+    def dispatch(self, req, uid=0):
         if not isinstance(req, dict):
             return {"ok": False, "error": "request must be a JSON object"}
         cmd = req.get("cmd")
+        if cmd not in READ_ONLY_COMMANDS and not may_control(uid):
+            log.warning("refused %r from user id %s", cmd, uid)
+            return {"ok": False, "error": "not allowed: log in at the laptop "
+                    "itself, or use an administrator account"}
         if cmd == "ping":
             return {"ok": True, "version": FROSTBYTE_VERSION}
         if cmd == "get_status":
@@ -779,6 +990,7 @@ class FrostByteDaemon:
                     return {"ok": False, "error": f"bad mode {mode!r}"}
                 self.mode = mode
                 self.config.mode = mode
+                self._curve_temps.clear()
                 return self._apply_and_save()
 
             if cmd == "set_fans":
@@ -799,30 +1011,43 @@ class FrostByteDaemon:
                 profile = str(req.get("profile", "")).strip()
                 if not self.hw.set_profile(profile):
                     return {"ok": False, "error": f"profile {profile!r} rejected"}
-                ac = self.hw.ac_online()
-                if ac is True:
-                    self.config.profile_ac = profile
-                elif ac is False:
-                    self.config.profile_battery = profile
-                self.config.save()
+                self._profile = self.hw.get_profile()
+                self._settle(5)     # the desktop may react to this change
+                self._remember_profile(profile)
                 return {"ok": True}
 
-            if cmd == "set_limiter":
-                if "battery_limiter" not in self.hw.features:
-                    return {"ok": False, "error": "battery_limiter unsupported"}
-                ok = self.hw.set_bool_attr("battery_limiter",
-                                           bool(req.get("enabled")))
-                return {"ok": ok}
+            if cmd == "set_device":
+                return self._set_device(str(req.get("name")), req.get("value"))
 
-            if cmd == "set_backlight_timeout":
-                if "backlight_timeout" not in self.hw.features:
-                    return {"ok": False, "error": "backlight_timeout unsupported"}
-                ok = self.hw.set_bool_attr("backlight_timeout",
-                                           bool(req.get("enabled")))
-                return {"ok": ok}
+            if cmd == "set_limiter":            # kept for older clients
+                return self._set_device("battery_limiter",
+                                        bool(req.get("enabled")))
+
+            if cmd == "set_backlight_timeout":  # kept for older clients
+                return self._set_device("backlight_timeout",
+                                        bool(req.get("enabled")))
+
+            if cmd == "set_keyboard":
+                if not self.hw.has_keyboard():
+                    return {"ok": False, "error": "this keyboard has no "
+                            "color zones the driver knows"}
+                given = {k: req[k] for k in ("effect", "brightness", "speed",
+                                             "direction", "colors") if k in req}
+                try:
+                    light = check_lighting(**{"effect": None, **given})
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                if not self.hw.set_keyboard(light):
+                    return {"ok": False,
+                            "error": "the driver refused the lighting"}
+                self.config.lighting = light
+                return {"ok": True, "saved": self.config.save()}
 
             if cmd == "set_follow_power":
                 self.config.follow_power_source = bool(req.get("enabled"))
+                self.last_ac = self.hw.ac_online()
+                self._settle(5)
+                self._apply_profile()
                 self.config.save()
                 return {"ok": True}
 
@@ -874,7 +1099,9 @@ class FrostByteDaemon:
                     break
                 data += chunk
             req = json.loads(data.decode().strip() or "{}")
-            reply = self.dispatch(req)
+            _pid, uid, _gid = struct.unpack("3i", conn.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            reply = self.dispatch(req, uid)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             reply = {"ok": False, "error": f"bad request: {exc}"}
         except Exception as exc:  # never let a client crash the daemon
@@ -892,7 +1119,7 @@ class FrostByteDaemon:
             os.unlink(SOCKET_PATH)
         self.server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server_sock.bind(SOCKET_PATH)
-        os.chmod(SOCKET_PATH, 0o666)  # local single-user machine; same model as DAMX
+        os.chmod(SOCKET_PATH, 0o666)     # anyone may ask; see may_control()
         self.server_sock.listen(8)
         log.info("listening on %s", SOCKET_PATH)
         while self.running:

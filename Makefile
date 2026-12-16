@@ -4,10 +4,13 @@
 #   make dist     -> both
 #   make clean    -> remove dist/
 #   make test     -> tests (fake hardware, no root)
+#   make shots    -> redraw the README screenshots
 
 VERSION := $(shell grep -Po 'FROSTBYTE_VERSION = "\K[^"]+' common/frostbyte_common.py)
 
-.PHONY: deb rpm pkg tarball dist clean test
+PYTHON ?= python3
+
+.PHONY: deb rpm pkg tarball dist clean test shots
 
 deb:
 	./packaging/build-deb.sh
@@ -27,7 +30,10 @@ tarball:
 dist: deb tarball
 
 test:
-	python3 -m unittest discover -s tests
+	$(PYTHON) -m unittest discover -s tests
+
+shots:
+	./scripts/screenshots.py
 
 clean:
 	rm -rf dist

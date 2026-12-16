@@ -6,18 +6,20 @@
 # Without the driver the GUI/CLI run but cannot talk to the fans.
 #
 # Build with:  nix build
-{ lib, stdenv, python3, makeWrapper }:
+{ lib, stdenv, python3, makeWrapper, qt6 }:
 
 let
   py = python3.withPackages (ps: [ ps.pyqt6 ]);
 in
 stdenv.mkDerivation rec {
   pname = "frostbyte";
-  version = "1.7.1";
+  version = "1.8.0";
 
   src = ./.;
 
-  nativeBuildInputs = [ makeWrapper ];
+  nativeBuildInputs = [ makeWrapper qt6.wrapQtAppsHook ];
+  buildInputs = [ qt6.qtbase qt6.qtsvg qt6.qtwayland ];
+  dontWrapQtApps = true;      # done below, for the GUI only
 
   installPhase = ''
     runHook preInstall
@@ -25,11 +27,14 @@ stdenv.mkDerivation rec {
     install -m644 common/frostbyte_common.py common/frostbyte_gpu.py "$out/lib/frostbyte/"
     install -m755 daemon/frostbyte-daemon.py cli/frostctl.py cli/frostbyte-gpu-run \
       gui/frostbyte_gui.py keyd/frostbyte-keyd.py "$out/lib/frostbyte/"
+    install -m644 gui/frostbyte.svg "$out/lib/frostbyte/"
 
-    makeWrapper "${py}/bin/python3" "$out/bin/frostbyte" \
+    makeWrapper "${py}/bin/python3" "$out/bin/frostbyte" "''${qtWrapperArgs[@]}" \
       --add-flags "$out/lib/frostbyte/frostbyte_gui.py"
     makeWrapper "${py}/bin/python3" "$out/bin/frostctl" \
       --add-flags "$out/lib/frostbyte/frostctl.py"
+    makeWrapper "${py}/bin/python3" "$out/bin/frostbyte-daemon" \
+      --add-flags "$out/lib/frostbyte/frostbyte-daemon.py"
     makeWrapper "${py}/bin/python3" "$out/bin/frostbyte-keyd" \
       --add-flags "$out/lib/frostbyte/frostbyte-keyd.py"
     makeWrapper "${py}/bin/python3" "$out/bin/frostbyte-gpu-run" \

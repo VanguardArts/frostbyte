@@ -92,21 +92,23 @@ def gpu_processes() -> list[dict]:
     return procs
 
 
+def offload_env() -> dict:
+    """This environment, plus what makes an app render on the dGPU."""
+    return dict(os.environ,
+                __NV_PRIME_RENDER_OFFLOAD="1",
+                __GLX_VENDOR_LIBRARY_NAME="nvidia",
+                __VK_LAYER_NV_optimus="NVIDIA_only")
+
+
 def launch_on_gpu(command: list[str], cwd: str | None = None):
     """Launch ``command`` on the NVIDIA dGPU via PRIME render offload.
 
     Returns the ``subprocess.Popen`` handle. The child is started in its own
     session so it survives FrostByte exiting the foreground.
     """
-    base = dict(os.environ)
-    base.update({
-        "__NV_PRIME_RENDER_OFFLOAD": "1",
-        "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
-        "__VK_LAYER_NV_optimus": "NVIDIA_only",
-    })
     return subprocess.Popen(
         command,
-        env=base,
+        env=offload_env(),
         cwd=cwd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

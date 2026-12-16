@@ -22,6 +22,9 @@ with open(os.path.join(ROOT, "etc", "frostbyte.conf"), encoding="utf-8") as fh:
     TEMPLATE = fh.read()
 
 
+RealHardware = fbd.Hardware
+
+
 class FakeHardware:
     def __init__(self):
         self.available = True
@@ -30,16 +33,34 @@ class FakeHardware:
         self.fans, self.fail, self.writes = (0, 0), False, 0
         self.driver_name = self.driver_version = self.sense_path = "fake"
 
-    def refresh(self): pass
+        self.ac, self.profile, self.settings = None, "balanced", {}
+        self.keyboard, self.kb_writes = True, []
+
+    def refresh(self): return False
     def detect(self): return self.available
     def cpu_temp(self): return self.cpu
     def gpu_temp(self): return self.gpu
     def gpu_asleep(self): return self.asleep
     def get_fan_speed(self): return self.fans
     def fan_rpms(self): return 3000, 3000
-    def ac_online(self): return None
-    def get_profile(self): return "balanced"
-    def profile_choices(self): return ["balanced"]
+    def ac_online(self): return self.ac
+    def get_profile(self): return self.profile
+    def profile_choices(self): return ["quiet", "balanced", "performance"]
+    def profile_manager(self): return None
+    def get_setting(self, name): return self.settings.get(name)
+    def has_keyboard(self): return self.keyboard
+
+    def set_profile(self, name):
+        self.profile = name
+        return True
+
+    def set_setting(self, name, value):
+        self.settings[name] = value
+        return True
+
+    def set_keyboard(self, lighting):
+        self.kb_writes.append(lighting)
+        return True
 
     def set_fan_speed(self, cpu, gpu, quiet=False):
         self.writes += 1
@@ -167,8 +188,8 @@ class Safety(Base):
     def test_lost_sensor_returns_that_fan_to_firmware(self):
         for mode in ("manual", "curve"):
             with self.subTest(mode):
-                d = self.daemon(f"[fans]\nmode={mode}\nmanual_cpu=10\n"
-                                "manual_gpu=10\n")
+                d = self.daemon(f"[fans]\nmode={mode}\nmanual_cpu=30\n"
+                                "manual_gpu=30\n")
                 d.tick()
                 before = d.hw.fans
                 d.hw.cpu = None
@@ -310,6 +331,174 @@ class Commands(Base):
 
     def test_request_must_be_an_object(self):
         self.assertFalse(self.daemon().dispatch([])["ok"])
+
+    def test_only_local_users_and_admins_may_change_things(self):
+        d = self.daemon()
+        with mock.patch.object(fbd, "LOGIND_USERS", self.dir), \
+                mock.patch.object(fbd, "ADMIN_GROUPS", ("no-such-group",)):
+            for seats, allowed in (("seat0", True), ("", False)):
+                with open(os.path.join(self.dir, "4242"), "w") as fh:
+                    fh.write(f"NAME=x\nSEATS={seats}\nUID=4242\n")
+                reply = d.dispatch({"cmd": "set_mode", "mode": "max"}, 4242)
+                self.assertEqual(reply["ok"], allowed)
+            self.assertFalse(d.dispatch({"cmd": "set_mode"}, 4243)["ok"])
+            self.assertTrue(d.dispatch({"cmd": "get_status"}, 4243)["ok"])
+
+    def test_socket_passes_on_who_is_asking(self):
+        d = self.daemon()
+        ours, theirs = fbd.socket.socketpair()
+        with ours, mock.patch.object(fbd, "may_control",
+                                     return_value=False) as check:
+            ours.sendall(b'{"cmd": "set_mode", "mode": "max"}\n')
+            d._client_thread(theirs)
+            self.assertIn(b"not allowed", ours.recv(4096))
+        check.assert_called_once_with(os.getuid())
+        self.assertEqual(d.mode, "auto")
+
+
+class Curves(Base):
+    def test_wobble_is_ignored_but_heat_is_not(self):
+        d = self.daemon("[fans]\nmode=curve\n")
+        d.hw.cpu = 71
+        d.tick()
+        n, speed = d.hw.writes, d.hw.fans
+        for i in range(10):
+            d.hw.cpu = 70 + i % 2
+            d.tick()
+        self.assertEqual((d.hw.writes, d.hw.fans), (n, speed))
+        d.hw.cpu = 72
+        d.tick()
+        self.assertGreater(d.hw.fans[0], speed[0])
+        d.hw.cpu = 65
+        d.tick()
+        self.assertEqual(d.hw.fans[0], 45)
+
+    def test_crawling_speeds_go_to_the_firmware(self):
+        d = self.daemon("[fans]\nmode=curve\n[curves]\ncpu=40:0,80:100\n")
+        for temp, speed in ((41, 0), (47, 0), (48, 20), (60, 50)):
+            d.hw.cpu = temp
+            d.tick()
+            self.assertEqual(d.hw.fans[0], speed)
+        d.dispatch({"cmd": "set_fans", "cpu": 1, "gpu": 60})
+        self.assertEqual(d.hw.fans, (0, 60))
+
+
+class Profiles(Base):
+    CONF = "[profiles]\nac=performance\nbattery=quiet\n"
+
+    def plugged_in(self, text=CONF):
+        d = self.daemon(text)
+        d.hw.ac = True
+        d.tick()
+        return d
+
+    def test_profile_follows_the_charger(self):
+        d = self.plugged_in()
+        self.assertEqual(d.hw.profile, "performance")
+        d.hw.ac = False
+        d.tick()
+        self.assertEqual(d.hw.profile, "quiet")
+
+    def test_turning_following_on_applies_it_now(self):
+        d = self.plugged_in(self.CONF + "follow_power_source=no\n")
+        self.assertEqual(d.hw.profile, "balanced")
+        d.dispatch({"cmd": "set_follow_power", "enabled": True})
+        self.assertEqual(d.hw.profile, "performance")
+
+    def test_choice_made_elsewhere_is_remembered(self):
+        d = self.plugged_in()
+        d._settle_until = 0
+        d.hw.profile = "balanced"
+        self.ticks(d, 2)
+        self.assertEqual(fbd.Config.load().profile_ac, "balanced")
+        self.assertEqual(fbd.Config.load().profile_battery, "quiet")
+
+    def test_automatic_change_after_plugging_in_is_not_a_choice(self):
+        d = self.plugged_in()
+        d.hw.profile = "balanced"
+        d.tick()
+        d._settle_until = 0
+        self.ticks(d, 2)
+        self.assertEqual(fbd.Config.load().profile_ac, "performance")
+
+
+class Device(Base):
+    def daemon(self, text=None):
+        d = super().daemon(text)
+        d.hw.features |= set(fbd.DEVICE_SETTINGS)
+        d.hw.settings = dict.fromkeys(fbd.DEVICE_SETTINGS, 0)
+        return d
+
+    def put(self, d, name, value):
+        return d.dispatch({"cmd": "set_device", "name": name, "value": value})
+
+    def test_settings_are_checked_and_show_up_at_once(self):
+        d = self.daemon()
+        self.assertEqual(d.status()["usb_charging"], 0)
+        self.assertTrue(self.put(d, "usb_charging", 20)["ok"])
+        self.assertTrue(self.put(d, "lcd_override", True)["ok"])
+        s = d.status()
+        self.assertEqual((s["usb_charging"], s["lcd_override"]), (20, True))
+        for name, value in (("usb_charging", 15), ("fan_speed", 1),
+                            ("lcd_override", "on"), ("lcd_override", [])):
+            self.assertFalse(self.put(d, name, value)["ok"])
+        d.hw.features.discard("lcd_override")
+        self.assertFalse(self.put(d, "lcd_override", 1)["ok"])
+
+    def test_calibration_only_runs_on_the_charger(self):
+        d = self.daemon()
+        d.hw.ac = False
+        self.assertFalse(self.put(d, "battery_calibration", 1)["ok"])
+        d.hw.ac = True
+        d.tick()
+        self.assertTrue(self.put(d, "battery_calibration", 1)["ok"])
+        d.tick()
+        self.assertEqual(d.hw.settings["battery_calibration"], 1)
+        d.hw.ac = False
+        d.tick()
+        self.assertEqual(d.hw.settings["battery_calibration"], 0)
+
+    def test_lighting_is_saved_and_restored(self):
+        d = self.daemon()
+        d.tick()
+        self.assertEqual(d.hw.kb_writes, [])        # never set: hands off
+        self.assertTrue(d.dispatch({
+            "cmd": "set_keyboard", "effect": "static", "brightness": 70,
+            "colors": ["#FF0000", "00ff00", "0000ff", "ffffff"]})["ok"])
+        again = self.daemon()
+        self.ticks(again, 3)
+        self.assertEqual(again.hw.kb_writes, d.hw.kb_writes)
+        with mock.patch.object(again, "_suspended_seconds",
+                               return_value=again._sleep_offset + 60):
+            self.ticks(again, 3)
+        self.assertEqual(len(again.hw.kb_writes), 2)
+
+    def test_bad_lighting_is_refused(self):
+        d = self.daemon()
+        for req in ({}, {"effect": "disco"}, {"effect": "wave", "speed": 10},
+                    {"effect": "static", "colors": ["red"]},
+                    {"effect": "static", "colors": ["ffffff"] * 3},
+                    {"effect": "static", "brightness": None},
+                    {"effect": []}):
+            with self.subTest(req):
+                self.assertFalse(d.dispatch({"cmd": "set_keyboard",
+                                             **req})["ok"])
+        self.assertEqual(d.hw.kb_writes, [])
+
+    def test_lighting_is_written_the_way_the_driver_reads_it(self):
+        hw = RealHardware.__new__(RealHardware)
+        with mock.patch.object(fbd, "KEYBOARD_PATH", self.dir):
+            for light, name, text in (
+                    (("static", 70, 5, "left", ["ff0000", "00ff00", "0000ff",
+                                                "ffffff"]),
+                     "per_zone_mode", "ff0000,00ff00,0000ff,ffffff,70"),
+                    (("shifting", 50, 3, "right", ["ff8000"]),
+                     "four_zone_mode", "4,3,50,2,255,128,0"),
+                    (("wave", 50, 3, "left"), "four_zone_mode",
+                     "3,3,50,1,255,255,255")):
+                self.assertTrue(hw.set_keyboard(fbd.check_lighting(*light)))
+                with open(os.path.join(self.dir, name)) as fh:
+                    self.assertEqual(fh.read(), text)
 
 
 if __name__ == "__main__":
