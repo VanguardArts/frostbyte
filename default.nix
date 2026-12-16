@@ -21,6 +21,8 @@ stdenv.mkDerivation rec {
   buildInputs = [ qt6.qtbase qt6.qtsvg qt6.qtwayland ];
   dontWrapQtApps = true;      # done below, for the GUI only
 
+  dontBuild = true;           # plain `make` would build the .deb
+
   installPhase = ''
     runHook preInstall
     install -dm755 "$out/lib/frostbyte"

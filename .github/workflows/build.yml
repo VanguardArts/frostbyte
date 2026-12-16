@@ -37,8 +37,7 @@ jobs:
             export NIX_CONFIG="experimental-features = nix-command flakes"
             cp -r /src /work && cd /work
             git config --global --add safe.directory "*"
-            nix flake lock && cat flake.lock
-            nix build
+            nix build --no-update-lock-file -L
             ./result/bin/frostctl --version
             ./result/bin/frostbyte-daemon 2>&1 | head -3 || true
             export QT_QPA_PLATFORM=offscreen
