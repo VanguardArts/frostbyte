@@ -16,6 +16,11 @@ existing tools proved buggy and silently lost their kernel driver on a kernel
 update. FrostByte is designed so that can't happen: the driver is a clean
 DKMS package that rebuilds itself on every kernel update.
 
+> **Note:** this page describes version 1.8.0, which is in this repository but
+> not released yet. The latest packaged release is 1.7.0; keyboard colors,
+> laptop settings, battery calibration and the new dashboard are not in it. To
+> use them now, [install from source](#from-source-any-distro).
+
 ## Features
 
 - 🌡 **Live monitoring** — CPU & GPU temperatures and real fan RPMs
@@ -254,10 +259,12 @@ methods (see credits), **use at your own risk**.
   and Acer's own NitroSense.
 
 FrostByte is free software under the **GNU GPL v3 or later** — see
-[LICENSE](LICENSE). The vendored driver keeps its own license
+[LICENSE](LICENSE). © 2026 [Vanguard Arts SRL](https://vanguardarts.vip/). The vendored driver keeps its own license
 (see [driver/acer-wmi-linuwu](driver/acer-wmi-linuwu)).
 
 ## Vanguard Arts
 
+FrostByte is made by **Vanguard Arts SRL**.
+
 - **Website:** https://vanguardarts.vip/
-- **Support:** [https://vanguardarts.vip/contact](https://vanguardarts.vip/contact)
+- **Contact and support:** https://vanguardarts.vip/contact
